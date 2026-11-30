@@ -1,0 +1,701 @@
+{
+  "ui": {
+    "home": "准备运行",
+    "account": "账号与学校",
+    "routes": "路线管理",
+    "photo": "人脸照片",
+    "guide": "使用教程",
+    "env": "运行环境",
+    "welcome_title": "欢迎使用 YunTrail",
+    "welcome_intro": "可以跟着引导依次检查环境、填好账号、选好任务与路线，再做一次不上传数据的离线检查。",
+    "welcome_start": "开始引导",
+    "welcome_later": "先自己看看",
+    "reopen_guide": "重新打开新手引导",
+    "wizard_": "新手引导",
+    "wizard_back": "上一步",
+    "wizard_next": "下一步",
+    "wizard_skip": "跳过此步",
+    "wizard_finish": "完成引导",
+    "wizard_0_title": "第 1 步 · 检查运行环境",
+    "wizard_0_help": "缺少核心组件时点击「安装核心依赖」即可，安装过程不影响系统其他环境。",
+    "wizard_1_title": "第 2 步 · 填写账号资料",
+    "wizard_1_help": "可通过「从抓包文本填入」快速导入，也可以对照字段手动填写后保存。",
+    "wizard_2_title": "第 3 步 · 选择任务与路线",
+    "wizard_2_help": "先选择要参加的跑步任务，再导入本地路线文件或从历史记录中挑选。",
+    "wizard_3_title": "第 4 步 · 准备人脸照片（可选）",
+    "wizard_3_help": "任务免人脸核验时可直接跳过；需要核验时选择清晰正面照即可。",
+    "wizard_4_title": "第 5 步 · 预览路线与离线检查",
+    "wizard_4_help": "点击「刷新路线」查看轨迹与打卡点，正式运行前建议先做一次「离线检查」。",
+    "ready_account": "已配置",
+    "missing_account": "待配置",
+    "ready_route": "已就绪",
+    "missing_route": "待选择任务或导入",
+    "ready_photo": "已配置",
+    "missing_photo": "未配置 · 可选",
+    "area_hint": "切换跑步任务会同步切换对应的规则与路线收藏。",
+    "route_canvas_title": "路线预览",
+    "route_empty": "暂无路线",
+    "go_routes": "前往路线管理",
+    "original": "原始模板（灰虚线）",
+    "prepared": "本次路线（彩色实线）",
+    "zoom": "局部放大",
+    "zoom_position": "调整观察位置",
+    "export_route": "保存路线文件",
+    "export_failed": "导出失败，请先点击「刷新路线」生成有效的路线预览。",
+    "select_route": "选择路线",
+    "select_route_help": "选用一条已导入的路线，或在当前任务的路线中随机选取。",
+    "random_route": "每次随机选一条",
+    "no_imported_routes": "暂无已导入路线",
+    "selected": "当前选用",
+    "use_route": "选用",
+    "route_pending": "待刷新",
+    "randomize": "开启轨迹与节奏微调",
+    "randomize_help": "在保持大致路线不变的前提下，加入轻微的位置偏移、用时浮动与步频波动，让每次记录更自然。",
+    "tuning_details": "微调参数",
+    "jitter_position": "位置微调范围 (米)",
+    "jitter_position_help": "轨迹点位的最大平滑偏移范围，默认 0.8 米较为自然。",
+    "jitter_duration": "时长微调比例 (%)",
+    "jitter_duration_help": "总用时的随机浮动幅度，默认 3%。",
+    "jitter_cadence": "步频微调范围 (spm)",
+    "jitter_cadence_help": "步频上下波动的范围，默认 4 步/分钟。",
+    "cadence_unit": "spm",
+    "stat_distance": "本次里程",
+    "stat_duration": "预计用时",
+    "stat_cadence": "平均步频",
+    "launch_title": "本次运行",
+    "plan_ready": "本次路线已就绪",
+    "plan_missing": "尚未刷新路线",
+    "table_mode": "本地路线模式",
+    "map_mode": "地图规划模式",
+    "run": "开始运行",
+    "stop": "停止任务",
+    "refresh": "刷新路线",
+    "route_meta": "{distance} km · {points} 个点",
+    "scale_m": "{meters} 米",
+    "run_need_account": "请先填写并保存账号信息。",
+    "run_need_route": "请先为当前任务导入路线。",
+    "run_need_binding": "请先在「路线管理」选择跑步任务。",
+    "run_need_env": "请先到「运行环境」安装核心依赖。",
+    "run_need_refresh": "请先点击「刷新路线」生成预览。",
+    "runtime_idle": "就绪",
+    "runtime_running": "运行中",
+    "runtime_waiting": "等待输入",
+    "runtime_done": "运行结束（退出码 {code}）",
+    "route_refreshed": "路线预览已更新",
+    "command_details": "查看运行命令",
+    "command_title": "完整运行命令预览",
+    "command_help": "显示实际执行的底层命令与工作目录，平时可忽略，排查问题时可复制。",
+    "command_invalid": "当前配置尚未填齐，暂无法生成命令",
+    "copy": "复制",
+    "copied": "已复制",
+    "cwd": "工作目录：",
+    "adapter_details": "运行参数说明",
+    "adapter_help": "点击「开始运行」后将使用当前预览的固定路线启动，并自动处理交互提示。",
+    "adapter_pending": "点击「开始运行」后，将按当前保存的设置与预览路线启动。",
+    "terminal_clear": "清空",
+    "terminal_collapse": "收起",
+    "terminal_expand": "弹出放大",
+    "terminal_placeholder": "运行中可在此回复提示，平时也可输入命令",
+    "terminal_reply": "输入回复",
+    "terminal_send": "发送",
+    "connected": "本地已连接",
+    "disconnected": "已断开",
+    "env_title": "Python 运行环境",
+    "env_intro_detail": "依赖安装在当前目录的独立环境中，不会改动系统 Python。",
+    "env_check": "检查环境",
+    "env_install": "安装核心依赖",
+    "source": "下载来源",
+    "source_tuna": "清华大学镜像源（国内推荐）",
+    "source_aliyun": "阿里云镜像源",
+    "source_official": "Python 官方源",
+    "env_details": "安装日志与详情",
+    "python_official": "Python 官方 Windows 下载",
+    "python_mirror": "国内 Python 安装包镜像",
+    "env_package_required": "核心必需",
+    "env_package_optional": "可选组件",
+    "env_bundled": "已内置",
+    "env_available": "已就绪",
+    "env_missing": "未安装",
+    "env_optional": "未安装（可选）",
+    "env_unchecked": "检查中",
+    "env_ready": "核心依赖已就绪",
+    "env_incomplete": "缺少核心依赖",
+    "env_installing": "正在安装依赖（{phase}），请稍候…",
+    "env_installed": "核心依赖安装完成，运行环境已就绪",
+    "env_install_failed": "依赖安装未完成，可展开日志查看报错，或更换下载来源后重试",
+    "capture_title": "从抓包文本填入",
+    "capture_open": "从抓包文本填入",
+    "capture_help": "粘贴抓包获取的 HTTP 请求头或 cURL 文本。解析仅在浏览器本地进行，不会上传，也不会覆盖学校接口或路线配置。",
+    "capture_input": "抓包文本输入框",
+    "capture_parse": "解析文本",
+    "capture_apply": "识别并填入表单",
+    "capture_conflict": "检测到多个不同内容，请手动选择",
+    "capture_conflict_help": "文本中匹配到了多组结果，请在下拉框中指定要采用的一项",
+    "capture_derived": "已由系统版本自动补齐",
+    "capture_ignored": "其余非账号字段已自动跳过，学校地址与密钥保持原样",
+    "capture_choose_conflict": "仍有冲突字段未选定，请先在下拉框中选择后再填入",
+    "capture_applied": "已从文本提取并填入账号资料",
+    "account_form_title": "账号信息",
+    "save_account": "保存账号配置",
+    "account_save_help": "资料保存在本机；查询任务、历史记录或运行打卡时会向学校服务器发送所需凭据。",
+    "reveal": "显示",
+    "hide": "隐藏",
+    "login_title": "账号密码登录",
+    "not_recommended": "（备用方式）",
+    "login_warning": "使用账号密码直接登录可能会导致手机端当前登录失效，建议优先通过抓包获取 Token。",
+    "login_user": "学号 / 手机号",
+    "login_user_help": "仅在向学校接口换取 Token 时临时使用，不写入配置文件。",
+    "login_password": "登录密码",
+    "login_password_help": "仅在本次登录时临时使用，请求结束后即释放，不写入任何文件或日志。",
+    "login_action": "登录并获取 Token",
+    "login_missing": "学号与密码均不能为空",
+    "login_success": "登录成功，已自动填入新获取的 Token 并保存",
+    "binding_title": "跑步任务",
+    "load_tasks": "读取任务",
+    "binding_missing": "请先读取并选择跑步任务。",
+    "binding_choose": "请选择跑步任务：",
+    "binding_select_help": "选择当前需要执行的打卡任务",
+    "binding_empty": "未获取到可用任务，请核对 Token 是否有效或检查网络连接",
+    "history_title": "历史跑步记录",
+    "query_history": "读取历史记录",
+    "history_loading": "正在查询学期列表与跑步记录，请稍候…",
+    "history_choose_term": "已获取学期列表，请选择学期后点击「查询记录」",
+    "history_no_terms": "未查询到可用学期，请核对 Token 是否有效",
+    "term": "选择学期",
+    "load_records": "查询记录",
+    "history_loaded": "共获取到 {count} 条历史记录",
+    "history_empty": "该学期内未查询到已完成的跑步记录",
+    "select_all": "全选",
+    "record_date": "日期",
+    "record_distance": "里程",
+    "record_duration": "用时",
+    "preview": "预览",
+    "history_preview": "历史路线预览",
+    "history_preview_empty": "点击记录旁的「预览」可在此查看轨迹",
+    "history_preview_meta": "{date} · {area}",
+    "area_unidentified": "未标注任务",
+    "record_select": "勾选 {date} 的路线",
+    "history_selected": "已选择 {count} 条路线",
+    "cancel_import": "取消",
+    "import_history": "导入选中路线",
+    "confirm_import_area": "确定将选中的路线导入到当前任务「{area}」中吗？",
+    "import_progress": "正在导入第 {current}/{total} 条（{date}）…",
+    "import_duplicate": "{date} 的路线已存在，已自动复用",
+    "import_success": "{date} 的历史路线导入成功",
+    "import_failed": "{date} 的路线数据下载失败",
+    "import_complete": "导入完成，共处理 {count} 条路线。",
+    "import_cancelled": "已取消后续导入，已完成的 {count} 条路线已保留。",
+    "import_next": "正在处理下一条…",
+    "library_title": "个人路线库",
+    "library_empty": "当前任务还没有路线。可点击「导入本地路线」或从历史记录中导入。",
+    "import_file": "导入本地路线",
+    "file_count": "已选择 {count} 个文件，单次最多导入 30 个。",
+    "file_size": "单个文件不能超过 {size}。",
+    "import_task_changed": "读取期间任务已切换，请确认目标任务后重新选择文件。",
+    "photo_generate_title": "人脸照片处理",
+    "photo_choose": "点击选择照片，或将照片拖入此处",
+    "photo_formats": "支持 JPG / PNG / WEBP · 不超过 20 MB",
+    "photo_change": "更换照片",
+    "photo_generate": "生成人脸数据",
+    "photo_generate_help": "仅在本地处理，不上传。请选择光线充足、面部清晰的正面照。",
+    "photo_chosen": "已选择照片",
+    "photo_processing": "正在处理照片…",
+    "photo_processed": "处理完成",
+    "photo_choose_first": "请先选择一张照片",
+    "photo_read_failed": "无法读取该照片文件，请确认文件是否完好",
+    "photo_size": "照片文件超过 20 MB 上限，请更换较小的图片",
+    "photo_result_title": "检测与裁剪预览",
+    "photo_empty": "尚未生成人脸结果",
+    "photo_passed": "检测通过",
+    "photo_choose_face": "画面中检测到多张人脸，请按编号选择本人",
+    "photo_face_numbers": "人脸编号预览",
+    "photo_actual": "裁剪后的人脸照片 (3:4)",
+    "photo_annotation": "人脸检测框与关键点",
+    "photo_face": "选择人脸 #{index}",
+    "photo_face_help": "请对照图片上的编号，选择属于本人的面孔",
+    "photo_result_meta": "尺寸：{width}×{height} 像素 · 置信度：{score}%",
+    "photo_apply": "应用到运行设置",
+    "photo_applied": "照片与检测数据已填入并保存",
+    "photo_json": "查看人脸检测数据",
+    "download_json": "下载检测文件",
+    "existing_media": "手动指定路径",
+    "use_face": "跑步时开启人脸核验",
+    "use_face_help": "任务要求人脸核验时开启；免人脸任务保持关闭即可。",
+    "photo_path": "照片文件路径",
+    "photo_path_help": "处理后的人脸图片本地路径",
+    "face_photo": "照片文件",
+    "detection_path": "识别信息文件路径",
+    "detection_path_help": "配套生成的人脸检测结果文件路径",
+    "face_detection": "识别文件",
+    "face_video": "动作视频路径（可选）",
+    "video_path": "动作视频文件路径",
+    "video_path_help": "可选配置；若设置了有效视频，运行时会优先使用视频。",
+    "save_media": "保存人脸设置",
+    "choose": "选择",
+    "advanced": "高级设置",
+    "advanced_intro": "通常保持默认配置即可，无需频繁修改。",
+    "launcher_settings": "运行偏好",
+    "interpreter": "Python 位置",
+    "interpreter_help": "留空会自动选用当前检测到的兼容 Python",
+    "mode": "路线模式",
+    "mode_help": "默认推荐「本地路线模式」。若使用地图规划模式，需自行申请高德开放平台 Web 服务 Key 并填入 map_key。",
+    "auto_confirm": "自动跳过确认提示",
+    "auto_confirm_help": "开启后自动确认运行提示，无需手动输入。",
+    "quick": "快速模式",
+    "quick_help": "跳过部分前置等待，加快启动速度。",
+    "face_mirror": "照片左右镜像翻转",
+    "face_mirror_help": "对照片及识别点做水平镜像，与前置摄像头方向保持一致。",
+    "raw_config": "编辑 config.ini",
+    "raw_config_help": "直接修改原始配置文件内容，修改后保存生效。",
+    "offline_check": "离线检查",
+    "shutdown": "安全退出程序",
+    "shutdown_confirm": "确定要完全关闭后台服务并退出吗？",
+    "shutdown_done": "后台服务已安全停止，现在可以关闭此网页。",
+    "save": "保存设置",
+    "saved": "设置已保存",
+    "field_help_missing": "该配置项暂无额外说明",
+    "preview_missing": "请先输入有效的文件路径后再预览",
+    "section_": "配置分区",
+    "section_Yun": "Yun · 学校服务接口与协议参数",
+    "section_User": "User · 个人账号与设备信息",
+    "section_Run": "Run · 跑步目标与微调范围",
+    "section_Login": "Login · 账号密码登录临时凭据",
+    "themes": "外观",
+    "confirm_title": "操作确认",
+    "cancel": "取消",
+    "continue": "继续",
+    "risk_count": "确认 {step} / 3",
+    "risk_next": "已了解，下一步",
+    "risk_submit": "确认继续",
+    "risk_login_title": "关于账号密码登录",
+    "risk_login_0": "学号与密码仅在本次换取 Token 时临时使用，不会写入配置文件或日志。",
+    "risk_login_1": "直接登录可能会导致手机端云运动 App 当前登录失效，需要重新登录。",
+    "risk_login_2": "如条件允许，仍建议通过抓包填入 Token。确认继续登录吗？",
+    "risk_login_check": "我已知晓可能影响手机端登录状态，确认继续。",
+    "error_general": "操作未能完成，可打开运行终端查看详细信息",
+    "error_account": "账号资料或 Token 未通过验证，请核对 5 项参数是否齐全有效",
+    "error_route": "路线生成出现异常，请回「路线管理」重新选择路线并刷新",
+    "error_environment": "Python 运行环境或依赖缺失，请前往「运行环境」安装核心依赖",
+    "error_busy": "当前任务仍在处理中，请稍候再试",
+    "error_details": "查看详细错误信息",
+    "error_multiline": "配置项数值中不可包含换行符",
+    "close": "关闭",
+    "photo_error_no_face_detected": "未在照片中检测到人脸，请更换光线充足、面部清晰的正面照重试",
+    "photo_error_quality_gate_failed": "照片未通过质量审核（如角度偏斜或人脸过小），请更换一张端正清晰的正面照",
+    "photo_error_dependency_unavailable": "照片处理组件尚未就绪，请前往「运行环境」点击「安装照片组件」",
+    "photo_error_image_invalid": "无法读取该图片文件，请确认文件完好且为 JPG、PNG 等常见格式",
+    "photo_error_image_too_large": "照片分辨率超过 2500 万像素上限，请适当缩小尺寸后重试",
+    "photo_error_source_too_large": "照片文件超过 20 MB 上限，请更换较小的图片",
+    "photo_error_model_missing": "内置人脸检测模型文件缺失，请重新解压完整压缩包以恢复",
+    "photo_error_model_invalid": "内置人脸检测模型文件校验失败，请重新解压完整压缩包",
+    "photo_error_processing_failed": "照片处理失败，可查看详情或更换照片重试",
+    "capture_error_size": "粘贴的文本超过 1 MB 上限，请只复制包含请求头的部分",
+    "capture_error_empty": "未在文本中识别到可用的账号字段，请确认是否复制了有效的请求信息",
+    "strategy_label": "路线模式",
+    "strategy_original": "按原路线",
+    "strategy_distance": "按里程生成",
+    "strategy_original_help": "保留导入轨迹的原有形状，仅做轻微的平滑偏移。",
+    "strategy_distance_help": "根据设定的目标里程范围自动计算圈数，每次点击「刷新路线」重新生成。",
+    "distance_min": "最少里程 (km)",
+    "distance_max": "最多里程 (km)",
+    "distance_help": "两个数值设为一致将固定该里程；设为区间时每次刷新在范围内随机抽取。",
+    "offset_preset": "轨迹偏移幅度",
+    "offset_light": "轻微",
+    "offset_medium": "适中",
+    "offset_strong": "明显",
+    "offset_custom": "自定义",
+    "offset_preset_help": "轻微约 0.8 米，适中约 3 米，明显约 5 米，也可选择自定义数值。",
+    "editor_title": "路线预览与微调",
+    "editor_help": "点击「刷新路线」后可直接在画布上拖拽调整，仅作用于本次运行，不改动原始路线文件。",
+    "editor_local": "局部调整",
+    "editor_point": "单点精修",
+    "editor_pan": "移动画布",
+    "editor_radius": "影响范围 (m)",
+    "editor_radius_help": "拖动点位时周边平滑过渡的距离，默认 15 米。",
+    "editor_fit": "适应路线",
+    "editor_expand": "展开大图",
+    "editor_collapse": "收起大图",
+    "editor_add": "添加点",
+    "editor_delete": "删除点",
+    "editor_undo": "撤销",
+    "editor_redo": "重做",
+    "editor_restore": "恢复初始状态",
+    "editor_retry": "重试保存",
+    "editor_selected": "第 {index} 个点 · 累计 {distance} km · 预计 {time}",
+    "editor_pass": "第 {current} 次经过 · 共 {total} 次",
+    "editor_empty": "刷新路线后即可查看和编辑。",
+    "editor_saving": "正在保存…",
+    "editor_saved": "已保存",
+    "editor_unsaved": "松开鼠标后自动保存。",
+    "editor_save_failed": "保存未成功，当前修改仍保留，可点击重试。",
+    "editor_discard": "当前有未锁定的手动调整，切换或刷新后将放弃这些修改，确定继续吗？",
+    "editor_restore_confirm": "确定要放弃所有手动调整，恢复到刚生成时的轨迹吗？",
+    "editor_locked": "正在保存或核对打卡规则，完成后才能点击「开始运行」。",
+    "editor_zoom_help": "滚轮缩放视野，空白处拖动或使用「移动画布」可平移，点击「适应路线」可重新居中。",
+    "checkpoint_title": "打卡点检查",
+    "checkpoint_show": "显示打卡点",
+    "checkpoint_refresh": "更新打卡点",
+    "checkpoint_pending": "尚未读取打卡点。",
+    "checkpoint_unknown": "打卡规则未确认。",
+    "checkpoint_failed": "路线未覆盖所有必需的打卡点。",
+    "checkpoint_ok": "打卡点检查通过。",
+    "checkpoint_updated": "更新于 {time}",
+    "checkpoint_distance": "打卡点 #{index}：最近距离 {distance} 米",
+    "checkpoint_changed": "服务器打卡点或规则已更新，请点击「更新打卡点」重新核对。",
+    "checkpoint_fetch_failed": "未能读取打卡点信息，请检查网络后点击「更新打卡点」重试。",
+    "checkpoint_empty": "当前任务未配置需要显示的打卡点。",
+    "checkpoint_rule": "有效打卡半径为 {radius} 米，画布上的半透明圆圈表示有效范围。",
+    "checkpoint_blocked": "打卡点核验未完成或未通过，暂不能开始运行。",
+    "history_duration_missing": "未提供",
+    "history_date_missing": "日期未提供",
+    "wizard_mode_help": "选择路线模式：「按原路线」保留原有轨迹做轻微偏移；「按里程生成」按设定公里数自动规划圈数。",
+    "mode_choice_pending": "请先选择一种路线模式，再点击「刷新路线」。",
+    "editor_add_help": "先选中一个点，再点击「添加点」，会在它与下一点之间插入新点。",
+    "editor_delete_help": "先选中一个点，再点击「删除点」，前后线段会直接相连。",
+    "editor_close": "收起编辑",
+    "checkpoint_not_required": "无强制打卡点。",
+    "checkpoint_details": "查看详情",
+    "route_refresh_failed": "路线刷新未能生成有效轨迹，请稍后重试。",
+    "route_generation_unavailable": "当前设置无法生成符合要求的路线，请核对里程范围与任务配置。",
+    "distance_invalid": "里程必须为正数，且最少里程不能大于最多里程。",
+    "editor_save_blocked": "修改尚未保存完成，请等待保存成功或点击重试后再开始。",
+    "editor_overlap_help": "多圈重叠路段可直接点击，通过旁边的小箭头切换查看经过次序与时间。",
+    "history_duration_loading": "正在读取用时…",
+    "history_duration_retry": "重试",
+    "env_install_photo": "安装照片组件",
+    "env_photo_ready": "照片组件已就绪，可在本地处理人脸",
+    "env_photo_optional": "免人脸任务或已有配套文件时，可跳过照片组件。",
+    "photo_dependency_help": "在本地处理照片前，需先安装可选的照片组件。",
+    "env_package_photo": "照片组件",
+    "env_source_environment": "本地独立环境",
+    "env_source_vendor": "随包内置",
+    "env_setup_failed_detail": "依赖安装未完成：{reason}。可展开详情查看日志，或切换下载来源后重试。",
+    "env_selected_python": "当前使用的 Python",
+    "env_auto_switch": "安装完成后会自动切换至该独立环境，无需手动修改路径。",
+    "task_label": "跑步任务",
+    "task_choose": "请选择跑步任务",
+    "task_none": "暂无可用任务",
+    "task_load": "读取任务",
+    "task_hint": "读取当前账号可用的跑步任务；切换任务后需重新点击「刷新路线」。",
+    "task_missing": "所选任务已不在当前列表中",
+    "task_selected": "已选任务：{name}",
+    "task_source": "来源任务：{task}",
+    "task_unidentified": "未标注",
+    "import_target": "导入目标：【{task}】",
+    "rename_route": "重命名",
+    "route_name": "路线名称",
+    "route_rename_saved": "路线名称已修改",
+    "delete_route": "删除",
+    "delete_selected": "删除选中",
+    "delete_history": "本次删除记录",
+    "undo_delete": "撤销删除",
+    "delete_removed": "已从当前任务中移除",
+    "delete_restored": "已恢复到当前任务",
+    "delete_empty": "本次暂无删除记录",
+    "delete_session_help": "删除记录仅在当前服务运行期间保留，彻底退出程序后自动清理。",
+    "export_original": "导出原路线",
+    "map_plain": "纯轨迹",
+    "map_street": "普通地图",
+    "map_help": "在线底图仅用于参考位置，不影响路线本身坐标。",
+    "map_load_failed": "地图背景未能加载，可点击重试或切回「轨迹视图」。",
+    "map_retry": "重试",
+    "map_fallback": "切回轨迹视图",
+    "default_school": "默认配置已预填，可在「账号与学校」按实际情况调整。",
+    "task_required": "开始运行前请先选择一项跑步任务",
+    "task_busy": "正在读取跑步任务，请稍候…",
+    "route_source": "来源：{source_task}",
+    "request_server_error": "学校服务器未完成本次请求（状态码 {code}），请稍候重试。",
+    "request_auth_error": "账号凭据未通过验证，请检查已保存的账号资料。",
+    "request_permission_error": "服务器拒绝了该请求，当前账号暂无权限。",
+    "request_rejected": "服务器未接受本次请求（业务码 {code}），请稍候重试。",
+    "request_network_error": "无法连接到学校服务器，请检查网络后重试。",
+    "request_decode_error": "服务器返回数据格式异常，暂无法解析。",
+    "history_summary_paused": "部分记录用时读取失败，已暂停后续自动获取，历史列表已保留。",
+    "task_source_column": "来源任务",
+    "history_list_summary": "共获取到 {count} 条历史记录",
+    "history_details_loading": "正在读取记录详情（{done}/{count}）…",
+    "history_partial_details": "有 {failed} 条记录详情暂无法获取，其余记录不受影响。",
+    "history_details_deferred": "已暂缓后续 {deferred} 条记录的自动详情读取，仍可手动点击单条获取。",
+    "history_record_unavailable": "该记录详情暂时不可用，可能受服务端状态或网络影响，可稍后重试。",
+    "history_detail_retry": "重试",
+    "history_detail_load": "读取详情",
+    "history_detail_paused": "因网络或凭据校验异常，详情自动读取已暂停。列表已保留，可检查网络后手动重试。"
+  },
+  "fields": {
+    "User.token": {
+      "label": "登录凭证 (token)",
+      "help": "从抓包文本中提取填入，用于向学校服务器验证账号身份，仅保存在本机。"
+    },
+    "User.device_id": {
+      "label": "手机设备标识 (device_id)",
+      "help": "手机的设备标识码，从抓包文本中提取，使记录与常用手机一致。"
+    },
+    "User.device_name": {
+      "label": "手机型号 (device_name)",
+      "help": "例如 Xiaomi 14、iPhone 等，从抓包文本中提取即可。"
+    },
+    "User.sys_edition": {
+      "label": "系统大版本 (sys_edition)",
+      "help": "例如 14、15，从抓包文本中提取，平时无需修改。"
+    },
+    "User.sys_version": {
+      "label": "系统版本 (sys_version)",
+      "help": "请求中的系统版本参数，从抓包填入时会自动填充，一般无需手动调整。"
+    },
+    "User.map_key": {
+      "label": "高德地图 Key (map_key)",
+      "help": "仅在使用「地图规划模式」时需要填写，使用默认本地路线模式无需配置。"
+    },
+    "User.utc": {
+      "label": "历史抓包时间 (utc)",
+      "help": "旧版预留字段，当前每次请求都会自动使用最新时间，无需修改。"
+    },
+    "User.uuid": {
+      "label": "历史抓包序号 (uuid)",
+      "help": "旧版预留字段，当前每次请求会自动生成新序号，保持默认即可。"
+    },
+    "User.sign": {
+      "label": "历史抓包签名 (sign)",
+      "help": "旧版预留字段，当前每次请求会自动计算新签名，无需修改。"
+    },
+    "User.legacy_uuid": {
+      "label": "兼容旧版固定序号 (legacy_uuid)",
+      "help": "兼容旧脚本的开关，通常保持关闭即可。"
+    },
+    "Yun.yun_host": {
+      "label": "云运动基础域名 (yun_host)",
+      "help": "预留域名配置，保持默认即可。"
+    },
+    "Yun.school_host": {
+      "label": "学校接口地址 (school_host)",
+      "help": "使用默认配置可保留此项，其他学校按实际情况填写。"
+    },
+    "Yun.publickey": {
+      "label": "通信公钥 (PublicKey)",
+      "help": "内置协议参数，已配置完成，请保持原样。"
+    },
+    "Yun.privatekey": {
+      "label": "通信私钥 (PrivateKey)",
+      "help": "内置协议参数，已配置完成，请保持原样。"
+    },
+    "Yun.cipherkeyencrypted": {
+      "label": "备用加密密钥 (cipherkeyencrypted)",
+      "help": "内置协议参数，保持默认即可。"
+    },
+    "Yun.cipherkey": {
+      "label": "备用对称密钥 (cipherkey)",
+      "help": "内置协议参数，常规请求使用动态密钥，保持默认即可。"
+    },
+    "Yun.md5key": {
+      "label": "签名密钥 (md5key)",
+      "help": "默认配置已包含所需的协议参数。"
+    },
+    "Yun.platform": {
+      "label": "客户端系统类型 (platform)",
+      "help": "默认预设为 android，一般无需调整。"
+    },
+    "Yun.app_edition": {
+      "label": "App 版本号 (app_edition)",
+      "help": "对应客户端版本号（默认 3.6.7），保持默认即可。"
+    },
+    "Yun.school_login_url": {
+      "label": "学校登录后缀 (school_login_url)",
+      "help": "使用账号密码登录时的接口后缀，默认配置已预填。"
+    },
+    "Yun.school_id": {
+      "label": "学校编号 (school_id)",
+      "help": "学校在系统内的编号，使用默认配置可保留当前值。"
+    },
+    "Yun.school_name": {
+      "label": "学校名称 (school_name)",
+      "help": "保存后，首页会显示这里填写的学校名称。"
+    },
+    "Run.min_distance": {
+      "label": "最低目标里程 (km)",
+      "help": "单次跑步的最少公里数，日常可直接在首页调节。"
+    },
+    "Run.allow_overflow_distance": {
+      "label": "超出浮动里程 (km)",
+      "help": "在最低里程基础上允许随机多跑的范围，避免每次里程完全一致。"
+    },
+    "Run.single_mileage_min_offset": {
+      "label": "最低里程偏移",
+      "help": "在任务最低里程上的附加微调值，保持默认 0 即可。"
+    },
+    "Run.single_mileage_max_offset": {
+      "label": "最高里程偏移",
+      "help": "在任务最高里程上的附加微调值，保持默认 0 即可。"
+    },
+    "Run.cadence_min_offset": {
+      "label": "最低步频偏移",
+      "help": "保持默认即可。"
+    },
+    "Run.cadence_max_offset": {
+      "label": "最高步频偏移",
+      "help": "保持默认即可。"
+    },
+    "Run.split_count": {
+      "label": "路线平滑分段数 (split_count)",
+      "help": "不可小于 2，保持默认 10 即可。"
+    },
+    "Run.exclude_points": {
+      "label": "预留排除点 (exclude_points)",
+      "help": "保持默认空列表即可。"
+    },
+    "Run.min_consume": {
+      "label": "最快配速 (min/km)",
+      "help": "配速范围的最快上限，用于防止配速过快。"
+    },
+    "Run.max_consume": {
+      "label": "最慢配速 (min/km)",
+      "help": "配速范围的最慢下限，确保处于达标配速区间内。"
+    },
+    "Run.strides": {
+      "label": "参考步长 (米)",
+      "help": "路线缺少步数信息时用于估算步数，默认 0.8 米。"
+    },
+    "Run.table_position_jitter_m": {
+      "label": "位置微调范围 (米)",
+      "help": "刷新路线时的坐标微小偏移幅度，默认 0.8 米。"
+    },
+    "Run.table_duration_jitter_ratio": {
+      "label": "时长微调比例",
+      "help": "总用时的随机浮动比例，默认 0.03（±3%）。"
+    },
+    "Run.table_cadence_jitter_spm": {
+      "label": "步频微调范围 (spm)",
+      "help": "步频的随机浮动幅度，默认 ±4 步/分钟。"
+    },
+    "Run.task_id": {
+      "label": "当前任务编号 (task_id)",
+      "help": "选择跑步任务后自动更新，无需手动修改。"
+    },
+    "Login.username": {
+      "label": "学号 / 手机号",
+      "help": "仅在密码登录时临时使用，不保存在配置文件中。"
+    },
+    "Login.password": {
+      "label": "登录密码",
+      "help": "仅在密码登录时临时使用，不写入任何本地文件或日志。"
+    }
+  },
+  "guide": {
+    "articles": [
+      {
+        "title": "启动与运行环境",
+        "paragraphs": [
+          "先将下载的 ZIP 压缩包完整解压，再打开文件夹双击 start.cmd。浏览器会自动打开本地工作台。",
+          "如果电脑里还没有兼容的 Python，会自动弹出环境准备窗口。点击「下载并启动」即可在当前文件夹内自动安装，不会影响系统里的其他软件；如果自己装过 Python，也可以点「选择已有 Python」手动指定。",
+          "进入工作台后，打开底部的「运行环境」可以查看各组件状态。日常使用只需确保核心依赖就绪；只有在需要人脸核验时，才需要点击「安装照片组件」。",
+          "首次打开会弹出新手引导，可按步骤快速完成配置；跳过后也能随时从右上角的「使用教程」重新打开。"
+        ],
+        "links": [
+          {
+            "label": "Python 官方 Windows 下载",
+            "url": "https://www.python.org/downloads/windows/"
+          }
+        ]
+      },
+      {
+        "title": "账号与学校配置",
+        "paragraphs": [
+          "工作台需要账号的登录凭证（Token）以及手机设备信息，用来向学校读取任务和历史记录。「学校与接口设置」已填入默认配置，可按你的学校调整。首页会显示保存后的学校名称。",
+          "第 1 步 · 开始采集（以安卓端的 PCAPdroid 为例）：打开 PCAPdroid，在「状态」页通过「应用过滤」选中要使用的跑步 App，点击开始。首次使用需确认创建本地 VPN（数据仅保留在手机本地）。",
+          "第 2 步 · 产生请求：切回已登录的跑步 App，刷新首页或切换几个普通页面，然后切回 PCAPdroid 停止采集。",
+          "第 3 步 · 复制请求文本。进入「连接」列表，按时间和 App 找到对应记录。演示环境里可从端口为 9008 的 HTTP 连接找起，其他环境可能不同。点开详情查看「载荷」，复制包含 token 和设备字段的那段文本。若载荷只显示加密数据，可使用服务提供的授权方式获取资料。",
+          "第 4 步 · 一键填入：回到电脑上的「账号与学校」，点击「从抓包文本填入」，将整段文本粘贴进去，点击「识别并填入表单」，核对五项资料后点击「保存账号配置」（若文本中只有 sysVersion，系统会自动补齐 sysEdition）。资料齐全时，保存后会自动读取任务。",
+          "第 5 步 · 确认结果：切换到「路线管理」查看任务列表是否已正常加载。若提示登录失效，可先在手机官方 App 中确认账号处于登录状态，再重新获取一次。",
+          "Token 相当于个人登录凭证，仅保存在本机。分享截图或请求文本前注意遮挡个人字段。通常不建议使用「账号密码登录」，因为这可能会导致手机端的登录状态失效。",
+          "下方是一段虚构的示例请求，可先复制用于体验「从抓包文本填入」，正式使用时请替换为自己手机获取的信息："
+        ],
+        "example": "POST /example/request HTTP/1.1\\\ntoken: example-token-only\\\nisApp: app\\\ndeviceId: example-device-id\\\ndeviceName: Example Phone\\\nversion: 3.6.7\\\nsysVersion: 16\\\nplatform: android\\\nContent-Type: application/json; charset=utf-8\\\nHost: 192.0.2.10:9008\\\nConnection: Keep-Alive",
+        "links": [
+          {
+            "label": "PCAPdroid 官方快速入门",
+            "url": "https://emanuele-f.github.io/PCAPdroid/quick_start"
+          }
+        ]
+      },
+      {
+        "title": "任务选择与路线管理",
+        "paragraphs": [
+          "打开底部的「路线管理」，点击「刷新任务列表」并选择一项任务（之后也可以在首页随时切换）。任务卡片会显示学校要求的里程范围以及人脸要求，仅在服务器明确返回免核验时才显示「免人脸」。",
+          "添加路线有两种方式：有 .json 路线文件时，点击右上角「导入本地路线」选择文件即可；想从历史记录里挑选，点击「读取历史记录」，选择学期后点击「查询记录」，找到目标记录点击「导入」。",
+          "每条路线均支持「选用」、「重命名」和「删除」。重复导入相同内容的路线会自动复用；误删后，在退出程序前点击右上角「撤销删除」即可恢复。"
+        ]
+      },
+      {
+        "title": "路线预览与离线检查",
+        "paragraphs": [
+          "回到「准备运行」，确认选好了任务和路线，点击「刷新路线」即可查看轨迹预览、预计里程、用时、配速与步频，并对照左侧「任务规则」核对范围。",
+          "两种路线模式：「按原路线」保留原有轨迹形态，仅加入轻微的自然偏移；「按里程生成」根据设定的公里数范围自动计算圈数。调整滑块或模式后，点击「刷新路线」使新设置生效。",
+          "在画布下方切换「轨迹视图」和「地图视图」。轨迹视图支持滚轮缩放和拖拽平移，双击或点「重置视角」可复位。地图视图可选高德中文、高德卫星或 Esri 卫星底图。点「保存路线文件」可将当前路线另存为 .json。",
+          "点击右侧「更新打卡点」可核对最新打卡规则（若规则包含有效半径，画布会显示对应范围圈）。正式运行前建议先点击「离线检查」：它仅在本机模拟走一遍完整流程，不会向学校上传任何数据，可在运行终端中查看结果。"
+        ]
+      },
+      {
+        "title": "人脸照片（需要时使用）",
+        "paragraphs": [
+          "如果任务显示「免人脸」，可跳过本页。",
+          "打开「人脸照片」，点击虚线框选择或直接拖入一张光线充足、面部无遮挡的正面照片（支持 JPG / PNG / WEBP），然后点击「生成人脸数据」，所有识别与裁剪均在本机完成，不会上传到网络。",
+          "若照片中包含多人，按编号预览选择本人即可；处理成功后会自动填入路径并保存设置。若提示缺少照片组件，前往「运行环境」点击「安装照片组件」即可；若照片未通过检测，可根据提示更换照片重试。"
+        ]
+      },
+      {
+        "title": "运行终端与退出程序",
+        "paragraphs": [
+          "「运行终端」位于「准备运行」页面，点击右上角「运行终端」即可展开，支持弹出放大、拖拽移动或收起。离线检查与正式运行的状态都会显示在此处；需要中止正在执行的任务时，点击终端上的「停止」或主按钮「停止任务」即可。",
+          "彻底退出：关闭浏览器标签页后，后台服务仍会继续运行。使用完毕需要完全退出时，请到「运行环境」点击「安全退出程序」，看到停止提示后再关闭网页。"
+        ]
+      },
+      {
+        "title": "备份与迁移",
+        "paragraphs": [
+          "个人配置位于 core/config.ini，工作台设置、收藏路线、处理后的照片和日志位于 .launcher/ 文件夹。",
+          "更换电脑或更新版本时，先通过「安全退出程序」关闭旧版本，再备份上述两处；将新版解压到独立文件夹后，按需迁移数据即可。迁移后请注意核对照片路径在新环境中是否仍然有效。"
+        ]
+      },
+      {
+        "title": "免责声明",
+        "paragraphs": [],
+        "warnings": [
+          {
+            "title": "仅供学习研究",
+            "text": "本程序仅供个人学习、研究和交流，涉及网络协议解析、本地自动化流程及图形界面交互，严禁用于商业牟利、有偿代跑及其他违法违规活动。"
+          },
+          {
+            "title": "无明示或暗示担保",
+            "text": "本程序按现状提供，对功能可用性、数据准确性、运行稳定性及持续可用性均不做任何明示或暗示担保。"
+          },
+          {
+            "title": "适配环境与版本限制",
+            "text": "默认配置按已测试的校园网络环境及 3.6.7 版客户端整理。其他学校、其他版本或接口变更后的兼容性需另行确认。自行修改配置需自行评估风险。"
+          },
+          {
+            "title": "使用风险与责任",
+            "text": "使用本程序可能导致跑步数据异常、考核成绩判定无效、账号受限或封禁，使用者须自行评估并承担全部直接或间接后果。"
+          }
+        ]
+      }
+    ]
+  },
+  "boot": {
+    "python_missing": "未检测到可用的 Python 环境。请在弹出窗口中点击「下载并启动」自动配置，或点击「选择已有 Python」手动指定。",
+    "start_failed": "工作台暂时未能打开，可再试一次；详细日志保存在 .launcher/server.log。",
+    "startup_title": "YunTrail · 启动提示",
+    "source_hint": "正在准备本地运行环境，如未配置 Python 将弹出引导窗口…",
+    "setup_title": "YunTrail · 运行环境准备",
+    "setup_intro": "未检测到兼容的 Python 环境。点击「下载并启动」将自动安装到当前目录（不影响系统环境），也可手动选择本机已有的 Python。",
+    "download_start": "下载并启动",
+    "choose_python": "选择已有 Python",
+    "close": "关闭",
+    "downloading": "正在下载官方 Python ({percent}%)，请保持网络连接…",
+    "verifying": "下载完成，正在校验文件完整性与数字签名…",
+    "installing": "正在本地目录中配置运行环境，请稍候…",
+    "setup_failed": "环境配置未完成：{reason}。可点击「重试」，或点击「选择已有 Python」手动指定。",
+    "invalid_python": "所选程序不是兼容的 Python（需要 3.10–3.13 版本），请重新选择 python.exe。",
+    "download_cancelled": "已取消下载，需要时可再次点击「下载并启动」。",
+    "unsupported_system": "当前系统架构暂不支持自动下载，请先手动安装 64 位 Python 后再重新启动。",
+    "download_retry": "重试"
+  }
+}

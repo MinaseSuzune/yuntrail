@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "runtime": {
+    "python_version": "3.13.17",
+    "minimum_compatible_version": "3.10.0",
+    "maximum_compatible_version_exclusive": "3.14.0",
+    "architecture": "amd64",
+    "installer_url": "https://www.python.org/ftp/python/3.13.17/python-3.13.17-amd64.exe",
+    "installer_file": "python-3.13.17-amd64.exe",
+    "installer_sha256": "5da012101ba2e17113a9a1cd901e9ce1441086f2b7ecb5de06ec94163899a190",
+    "authenticode_required_status": "Valid",
+    "authenticode_signer_subject_contains": "Python Software Foundation",
+    "required_stdlib_imports": ["tkinter", "venv", "ssl"],
+    "install_options": {
+      "install_all_users": false,
+      "include_pip": true,
+      "include_tcltk": true,
+      "include_launcher": false,
+      "install_launcher_all_users": false,
+      "prepend_path": false,
+      "shortcuts": false,
+      "associate_files": false,
+      "include_test": false,
+      "include_doc": false,
+      "include_dev": false,
+      "include_symbols": false,
+      "include_debug": false
+    }
+  }
+}

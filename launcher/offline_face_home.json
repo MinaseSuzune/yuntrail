@@ -1,0 +1,22 @@
+{
+  "msg": "启动器离线 fixture：虚构数据，仅用于本地管线检查",
+  "code": 200,
+  "data": {
+    "cralist": [{
+      "id": 900001,
+      "schoolId": "112",
+      "raType": "T1",
+      "raRunArea": "OFFLINE-AREA",
+      "raDislikes": 1,
+      "cardRange": 10,
+      "raSingleMileageMin": 1.0,
+      "raSingleMileageMax": 2.5,
+      "raCadenceMin": 100,
+      "raCadenceMax": 210,
+      "runFaceStatus": "Y",
+      "points": "117.251018,31.751584|117.251118,31.751684"
+    }],
+    "dry_face_windows": [0.5],
+    "dry_face_compare_status": "Y"
+  }
+}

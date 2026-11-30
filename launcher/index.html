@@ -1,0 +1,581 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>YunTrail</title>
+  <link rel="stylesheet" href="/assets/leaflet/leaflet.css">
+  <link rel="stylesheet" href="/styles/atelier.css">
+</head>
+<body>
+
+  <canvas id="art-canvas" aria-label="轨迹预览画布"></canvas>
+  <div id="real-map-layer" aria-label="地图视图"></div>
+
+  <div class="atmosphere-grain" aria-hidden="true"></div>
+  <div class="atmosphere-vignette" aria-hidden="true"></div>
+  <div class="frame-hairlines" aria-hidden="true"></div>
+  <div class="tactical-ruler left" aria-hidden="true"></div>
+  <div class="tactical-ruler right" aria-hidden="true"></div>
+
+  <div class="atelier-shell">
+    <!-- Minimalist top header -->
+    <header class="gallery-header">
+      <div class="brand-title">YunTrail</div>
+
+      <div class="header-meta">
+        <div class="status-halo" id="status-halo">
+          <span class="status-dot"></span>
+          <span id="status-text">就绪</span>
+        </div>
+
+        <div class="palette-bar" role="group" aria-label="切换主题">
+          <button type="button" class="palette-swatch swatch-paper active" data-theme-pick="paper" title="宣纸 · 墨韵"></button>
+          <button type="button" class="palette-swatch swatch-dracula" data-theme-pick="dracula" title="子夜 · 星图"></button>
+          <button type="button" class="palette-swatch swatch-nord" data-theme-pick="nord" title="青岚 · 雾山"></button>
+          <button type="button" class="palette-swatch swatch-jirai" data-theme-pick="jirai" title="地雷粉 · 暗夜樱"></button>
+        </div>
+
+        <button type="button" class="icon-pill" id="btn-open-guide">使用教程</button>
+        <button type="button" class="icon-pill" id="terminal-toggle" aria-controls="ink-terminal" aria-expanded="false">运行终端</button>
+      </div>
+    </header>
+
+    <!-- Ultra-Minimalist Top Slim Progress Hairline (Hidden when idle; expands details on hover!) -->
+    <div class="slim-progress-wrap" id="slim-progress-wrap" aria-live="polite">
+      <div class="slim-progress-hit">
+        <div class="slim-progress-track">
+          <div class="slim-progress-fill" id="mph-fill"></div>
+        </div>
+        <div class="slim-progress-detail">
+          <span id="mph-dist">0.00 / -- KM</span>
+          <span class="slim-progress-pct" id="mph-pct">0.0%</span>
+          <span id="mph-time">00:00 / --:--</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5-Step Onboarding Ribbon (Next/Prev auto-navigates directly to that step's page!) -->
+    <section class="wizard-ribbon" id="wizard-ribbon" aria-label="新手引导">
+      <div class="wizard-left">
+        <span class="wizard-step-badge" id="wizard-step-badge">新手引导 1 / 5</span>
+        <div>
+          <div class="wizard-title" id="wizard-title">检查运行环境</div>
+          <div class="wizard-desc" id="wizard-desc">先看看基础组件是不是已经装好，缺什么在这页点一下安装就行。</div>
+        </div>
+      </div>
+      <div class="wizard-actions">
+        <button type="button" class="icon-pill" id="wizard-demo-btn" style="display:none;">载入演示数据</button>
+        <button type="button" class="icon-pill" id="wizard-prev">上一步</button>
+        <button type="button" class="icon-pill active" id="wizard-next">下一步 →</button>
+        <button type="button" class="icon-pill" id="wizard-dismiss">收起</button>
+      </div>
+    </section>
+
+    <main class="stage-container">
+
+      <!-- 01 准备运行 -->
+      <section class="chamber active" id="chamber-stage" aria-label="准备运行">
+        <div class="left-column">
+          <div class="hero-metric-block">
+            <div class="poetic-kicker" id="task-kicker">尚未选择任务</div>
+            <div class="hero-distance">
+              <span id="hero-km">--</span>
+              <span class="hero-unit">KM</span>
+            </div>
+            <div class="hero-route-name" id="hero-route-title">选好任务后即可导入路线</div>
+            <div class="hero-route-meta">
+              <span id="hero-pace">配速 --</span>
+              <span id="hero-cadence">步频 --</span>
+              <span id="hero-dur-inline"></span>
+              <span id="hero-hash" class="hash-fade">校验码 --</span>
+            </div>
+            <div class="prts-telemetry-grid">
+              <div class="prts-cell">
+                <div class="prts-cell-k">预计用时</div>
+                <div class="prts-cell-v" id="prts-dur">--</div>
+              </div>
+              <div class="prts-cell">
+                <div class="prts-cell-k">平均步频</div>
+                <div class="prts-cell-v" id="prts-cad">--</div>
+              </div>
+              <div class="prts-cell">
+                <div class="prts-cell-k">打卡点</div>
+                <div class="prts-cell-v" id="prts-cp">0 / 0</div>
+              </div>
+            </div>
+          </div>
+
+          <section class="task-rules" aria-label="当前任务规则">
+            <div class="task-rules-heading">任务规则</div>
+            <dl>
+              <div><dt>单次里程</dt><dd id="task-rule-distance">—</dd></div>
+              <div><dt>人脸核验</dt><dd id="task-rule-face">—</dd></div>
+            </dl>
+          </section>
+
+          <div class="atelier-card">
+            <div class="card-eyebrow">
+              <strong>任务与路线</strong>
+              <span>基础设置</span>
+            </div>
+
+            <div class="control-row">
+              <select class="art-select" id="select-task" aria-label="选择跑步任务"></select>
+              <button type="button" class="icon-pill" id="btn-sync-tasks-home">读取任务</button>
+            </div>
+
+            <div class="control-row">
+              <select class="art-select" id="select-route" aria-label="选择路线"></select>
+              <button type="button" class="icon-pill active" id="btn-refresh-route">刷新路线</button>
+            </div>
+
+            <div class="segment-bar" role="group" aria-label="路线生成策略">
+              <button type="button" class="segment-btn active" data-strategy="original">按原路线</button>
+              <button type="button" class="segment-btn" data-strategy="distance">按里程生成</button>
+            </div>
+
+            <div class="sculpt-row" id="distance-range-row" style="display:none;">
+              <div class="sculpt-head">
+                <span>目标里程范围</span>
+                <span class="sculpt-val" id="val-dist">1.60 – 5.00 km</span>
+              </div>
+              <div class="control-row">
+                <input class="art-input mono" id="inp-dist-min" type="number" step="0.1" min="0.5" max="20" value="1.6" aria-label="最少里程">
+                <span style="color:var(--ink-muted);">–</span>
+                <input class="art-input mono" id="inp-dist-max" type="number" step="0.1" min="0.5" max="20" value="5.0" aria-label="最多里程">
+              </div>
+            </div>
+
+            <div class="sculpt-row">
+              <div class="sculpt-head">
+                <span>位置微调范围</span>
+                <span class="sculpt-val" id="val-jitter">0.8 m</span>
+              </div>
+              <input type="range" class="art-slider" id="slider-jitter" min="0" max="8" step="0.2" value="0.8">
+            </div>
+
+            <div class="sculpt-row">
+              <div class="sculpt-head">
+                <span>时长微调比例</span>
+                <span class="sculpt-val" id="val-pace">3.0 %</span>
+              </div>
+              <input type="range" class="art-slider" id="slider-pace" min="0" max="8" step="0.5" value="3.0">
+            </div>
+
+            <div class="sculpt-row">
+              <div class="sculpt-head">
+                <span>步频微调范围</span>
+                <span class="sculpt-val" id="val-cadence">4 spm</span>
+              </div>
+              <input type="range" class="art-slider" id="slider-cadence" min="0" max="10" step="1" value="4">
+            </div>
+
+
+          </div>
+        </div>
+
+        <div class="canvas-breathing-stage">
+          <div class="canvas-toolbar" role="group" aria-label="路线预览工具">
+            <div class="view-mode-switch" role="group" aria-label="切换路线视图">
+              <button type="button" class="view-mode-btn" data-view-mode="art" aria-pressed="true">轨迹视图</button>
+              <button type="button" class="view-mode-btn" data-view-mode="map" aria-pressed="false">地图视图</button>
+            </div>
+            <div class="canvas-caption">
+              <span id="cursor-coords">等待载入路线</span>
+              <button type="button" id="btn-tile-switch" hidden>底图：高德中文</button>
+              <button type="button" id="btn-map-recenter" hidden>定位任务区</button>
+              <button type="button" id="btn-reshuffle">重置视角</button>
+              <button type="button" id="btn-export-plan">保存路线文件</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ritual-column" id="ritual-column">
+          <div class="ritual-cards-stack">
+          <div class="atelier-card">
+            <div class="card-eyebrow">
+              <strong>打卡点检查</strong>
+              <span id="cp-summary">还没读取</span>
+            </div>
+            <div class="checkpoint-list" id="checkpoint-list"></div>
+            <div style="display:flex;gap:8px;margin-top:10px;">
+              <button type="button" class="ghost-btn" id="btn-refresh-cp">更新打卡点</button>
+              <button type="button" class="ghost-btn" id="btn-save-run-cfg">保存微调参数</button>
+            </div>
+          </div>
+
+          <details class="atelier-card command-preview">
+            <summary>启动命令预览</summary>
+            <div class="cmd-preview-box" id="cmd-preview">正在读取本地设置…</div>
+          </details>
+
+          <div class="readiness-strip" id="readiness-strip">正在检查准备情况…</div>
+
+          <div class="launch-actions">
+            <button type="button" class="launch-btn" id="btn-launch">
+              <span id="launch-label">开始运行</span>
+            </button>
+            <button type="button" class="dry-btn" id="btn-dry" title="只在本机模拟检查一遍，不会上传任何数据">离线检查</button>
+          </div>
+          </div>
+          <div class="terminal-dock-slot" id="terminal-dock-slot">
+            <aside class="ink-terminal" id="ink-terminal" aria-label="运行终端">
+              <div class="term-head" id="term-drag-handle" title="按住标题栏拖拽可以移出来放大">
+                <span id="term-title-label">运行终端</span>
+                <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+                  <button type="button" id="term-popout" style="background:none;border:none;color:#9FC5BD;cursor:pointer;font-family:inherit;font-size:11px;white-space:nowrap;">弹出放大</button>
+                  <button type="button" id="term-stop" style="background:none;border:none;color:#E07A5F;cursor:pointer;font-family:inherit;font-size:11px;white-space:nowrap;">停止</button>
+                  <button type="button" id="term-clear" style="background:none;border:none;color:#9E9689;cursor:pointer;font-family:inherit;font-size:11px;white-space:nowrap;">清空</button>
+                  <button type="button" id="term-close" style="background:none;border:none;color:#DFBE82;cursor:pointer;font-family:inherit;font-size:11px;white-space:nowrap;">收起</button>
+                </div>
+              </div>
+              <pre class="term-body" id="term-body" tabindex="0" aria-label="终端输出">[YunTrail] 工作台已就绪。
+</pre>
+              <form class="term-form" id="term-form">
+                <input id="term-input" type="text" autocomplete="off" placeholder="运行中可在这里回复提示，平时也可输入命令…">
+                <button type="submit">发送 ↵</button>
+              </form>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- 02 路线管理 -->
+      <section class="chamber" id="chamber-gallery" aria-label="路线管理">
+        <div class="chamber-header">
+          <div>
+            <div class="poetic-kicker" id="gallery-task-kicker">尚未选择任务</div>
+            <h1 class="chamber-title">路线管理与历史导入</h1>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="file" id="import-json-input" accept=".json" multiple style="display:none;">
+            <button type="button" class="icon-pill active" id="btn-import-local">导入本地路线</button>
+            <button type="button" class="icon-pill" id="btn-load-history">读取历史记录</button>
+            <button type="button" class="icon-pill" id="btn-undo-delete" style="display:none;">撤销删除</button>
+          </div>
+        </div>
+
+        <div class="atelier-card" style="padding:14px 18px;">
+          <div class="card-eyebrow" style="margin-bottom:10px;padding-bottom:8px;">
+            <strong>跑步任务</strong>
+            <button type="button" class="icon-pill" id="btn-refresh-tasks-gallery" style="height:26px;font-size:11px;">刷新任务列表</button>
+          </div>
+          <div id="task-list" class="task-list"></div>
+        </div>
+
+        <div class="route-wall" id="route-wall"></div>
+
+        <div class="atelier-card" id="history-card">
+          <div class="card-eyebrow">
+            <strong>历史跑步记录</strong>
+            <span id="history-status">按学期查找</span>
+          </div>
+          <div class="control-row" style="max-width:460px;">
+            <select class="art-select" id="select-term" aria-label="选择学期">
+              <option value="">还没读取学期</option>
+            </select>
+            <button type="button" class="icon-pill" id="btn-fetch-records">查询记录</button>
+          </div>
+          <div class="history-panel" id="history-list"></div>
+        </div>
+      </section>
+
+      <!-- 03 账号与学校配置 -->
+      <section class="chamber" id="chamber-account" aria-label="账号与学校配置">
+        <div style="display:flex;flex-direction:column;gap:18px;">
+          <div class="atelier-card">
+            <div class="card-eyebrow">
+              <strong>账号信息</strong>
+              <span>必填 5 项</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-group full">
+                <label class="field-label" for="inp-token">登录凭证 (Token)</label>
+                <input class="art-input mono" id="inp-token" type="password" placeholder="粘贴抓包里获取的 Token">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-device-id">手机设备标识</label>
+                <input class="art-input mono" id="inp-device-id" type="text" placeholder="对应请求里的 deviceId">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-device-name">手机型号</label>
+                <input class="art-input mono" id="inp-device-name" type="text" placeholder="如 Xiaomi 14">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-sys-edition">系统大版本</label>
+                <input class="art-input mono" id="inp-sys-edition" type="text" placeholder="如 14">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-sys-version">系统版本</label>
+                <input class="art-input mono" id="inp-sys-version" type="text" placeholder="如 Android 14 或 14">
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="icon-pill active" id="btn-save-account">保存账号配置</button>
+              <button type="button" class="icon-pill" id="btn-open-capture">从抓包文本填入</button>
+              <span style="font-size:11.5px;color:var(--ink-muted);">5 项填齐后保存，会自动读取任务列表。</span>
+            </div>
+          </div>
+
+          <div class="atelier-card">
+            <div class="card-eyebrow">
+              <strong>学校与接口设置</strong>
+              <span>合大无需修改</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-group">
+                <label class="field-label" for="inp-school-name">学校名称</label>
+                <input class="art-input" id="inp-school-name" type="text" placeholder="填写学校名称">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-school-id">学校 ID</label>
+                <input class="art-input mono" id="inp-school-id" type="text" placeholder="school_id">
+              </div>
+              <div class="field-group full">
+                <label class="field-label" for="inp-school-host">学校登录地址</label>
+                <input class="art-input mono" id="inp-school-host" type="text" placeholder="http://.../m-api">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-yun-host">云运动接口</label>
+                <input class="art-input mono" id="inp-yun-host" type="text" placeholder="https://sports.yzhiee.com:8085">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-app-edition">App 版本号</label>
+                <input class="art-input mono" id="inp-app-edition" type="text" placeholder="3.6.7">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:18px;">
+          <div class="atelier-card">
+            <div class="card-eyebrow">
+              <strong>账号密码登录</strong>
+              <span>备用方式</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-group">
+                <label class="field-label" for="inp-login-user">学号 / 手机号</label>
+                <input class="art-input mono" id="inp-login-user" type="text" placeholder="输入学号或手机号">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="inp-login-pass">登录密码</label>
+                <input class="art-input mono" id="inp-login-pass" type="password" placeholder="仅这次临时使用，不保存">
+              </div>
+            </div>
+            <label class="switch-inline" style="margin-top:10px;">
+              <span>我了解这样做可能会让手机上的 App 退出登录。</span>
+              <input type="checkbox" id="chk-login-ack">
+            </label>
+            <button type="button" class="icon-pill active" id="btn-password-login" style="margin-top:12px;">登录并获取 Token</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 04 人脸照片 -->
+      <section class="chamber" id="chamber-photo" aria-label="人脸照片">
+        <div class="darkroom-stage">
+          <div class="viewfinder-grid"></div>
+          <div class="face-reticle" id="face-reticle">
+            <div id="darkroom-placeholder" style="text-align:center;padding:14px;">
+              <div style="font-family:var(--font-serif);font-size:18px;letter-spacing:0.12em;">人脸照片处理</div>
+              <div style="font-family:var(--font-mono);font-size:10px;opacity:0.6;margin-top:5px;">只在电脑本地处理 · 不会上传</div>
+            </div>
+            <span class="reticle-label" id="reticle-label">选一张清晰正面照</span>
+          </div>
+        </div>
+
+        <div class="atelier-card" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="card-eyebrow">
+            <strong>人脸照片设置</strong>
+            <span>免人脸可跳过</span>
+          </div>
+          <label class="switch-inline" style="margin-top:0;">
+            <span>跑步时开启人脸核验</span>
+            <input type="checkbox" id="chk-use-face">
+          </label>
+          <label class="switch-inline" style="margin-top:0;">
+            <span>照片左右镜像翻转</span>
+            <input type="checkbox" id="chk-face-mirror">
+          </label>
+
+          <div class="field-group">
+            <label class="field-label" for="inp-face-photo">照片文件</label>
+            <div class="control-row">
+              <input class="art-input mono" id="inp-face-photo" type="text" placeholder="选好照片或生成后会自动填入">
+              <button type="button" class="icon-pill" data-choose="photo" data-target="inp-face-photo">选择</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="inp-face-det">识别信息文件</label>
+            <div class="control-row">
+              <input class="art-input mono" id="inp-face-det" type="text" placeholder="点下方「生成人脸数据」后自动填入">
+              <button type="button" class="icon-pill" data-choose="detection" data-target="inp-face-det">选择</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">导入照片</span>
+            <input id="photo-file-input" type="file" accept="image/*" style="display:none;">
+            <div class="photo-dropzone" id="photo-dropzone" role="button" tabindex="0" aria-label="点这里选照片或直接拖进来">
+              <div class="photo-dropzone-title">点这里选照片，也可以直接拖进来</div>
+              <div class="photo-dropzone-sub">支持 JPG / PNG / WEBP · 全程仅在本地处理</div>
+              <span class="photo-dropzone-file" id="photo-dropzone-file"></span>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
+            <button type="button" class="icon-pill active" id="btn-prepare-photo">生成人脸数据</button>
+            <button type="button" class="icon-pill" id="btn-save-photo">保存人脸设置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 05 运行环境 -->
+      <section class="chamber" id="chamber-atelier" aria-label="运行环境">
+        <div class="atelier-card">
+          <div class="card-eyebrow">
+            <strong>Python 运行环境</strong>
+            <span>独立环境 · 不乱动系统</span>
+          </div>
+          <div class="field-group" style="margin-bottom:12px;">
+            <label class="field-label" for="inp-interpreter">Python 位置</label>
+            <div class="control-row">
+              <input class="art-input mono" id="inp-interpreter" type="text" placeholder="留空会自动查找，也可手动选 python.exe">
+              <button type="button" class="icon-pill" data-choose="python" data-target="inp-interpreter">选择</button>
+            </div>
+          </div>
+          <div class="field-group" style="margin-bottom:12px;">
+            <label class="field-label" for="select-mirror">组件下载渠道</label>
+            <select class="art-select" id="select-mirror">
+              <option value="tuna">清华大学镜像源（国内推荐）</option>
+              <option value="aliyun">阿里云镜像源（Aliyun）</option>
+              <option value="official">Python 官方源</option>
+            </select>
+          </div>
+          <div class="dep-row"><span>Python 版本</span><span class="dep-badge" id="env-py-ver">检测中…</span></div>
+          <div class="dep-row"><span>核心运行环境</span><span class="dep-badge" id="env-venv-state">检测中…</span></div>
+          <div class="dep-row"><span>人脸照片组件</span><span class="dep-badge" id="env-photo-state">检测中…</span></div>
+          <p id="env-install-status" class="empty-hint" role="status" hidden></p>
+          <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;">
+            <button type="button" class="icon-pill" id="btn-check-env">检查环境</button>
+            <button type="button" class="icon-pill active" id="btn-install-core">安装核心依赖</button>
+            <button type="button" class="icon-pill" id="btn-install-photo">安装照片组件</button>
+            <button type="button" class="icon-pill danger" id="btn-shutdown" title="彻底退出后台程序">安全退出程序</button>
+          </div>
+        </div>
+
+        <div class="atelier-card">
+          <div class="card-eyebrow">
+            <strong>组件检查结果</strong>
+            <span id="env-pkg-summary">待检查</span>
+          </div>
+          <div id="dep-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Floating Bottom Dock -->
+  <nav class="floating-dock" aria-label="页面导航">
+    <button type="button" class="dock-item active" data-chamber="stage"><span class="dock-idx">01</span>准备运行</button>
+    <button type="button" class="dock-item" data-chamber="gallery"><span class="dock-idx">02</span>路线管理</button>
+    <button type="button" class="dock-item" data-chamber="account"><span class="dock-idx">03</span>账号与学校</button>
+    <button type="button" class="dock-item" data-chamber="photo"><span class="dock-idx">04</span>人脸照片</button>
+    <button type="button" class="dock-item" data-chamber="atelier"><span class="dock-idx">05</span>运行环境</button>
+  </nav>
+
+
+
+  <!-- First-Time Welcome Onboarding Popup -->
+  <div class="mini-modal-backdrop" id="welcome-backdrop" role="dialog" aria-modal="true" aria-label="欢迎使用 YunTrail">
+    <div class="mini-modal">
+      <div class="card-eyebrow"><strong>欢迎使用 YunTrail</strong><span>新手引导</span></div>
+      <h3>第一次使用</h3>
+      <p>可以跟着引导依次检查环境、填好账号、选好任务和路线，再做一次不上传数据的离线检查。</p>
+      <p style="font-size:12px;color:var(--ink-muted);">想先自己看看也可以，之后随时点右上角的「使用教程」就能重新打开引导。</p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap;">
+        <button type="button" class="icon-pill" id="welcome-skip">先自己看看</button>
+        <button type="button" class="icon-pill active" id="welcome-start">开始引导 →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Editorial Detailed Guide Modal -->
+  <div class="guide-backdrop" id="guide-backdrop" role="dialog" aria-modal="true" aria-label="使用教程">
+    <div class="guide-modal">
+      <div class="guide-modal-head">
+        <h2>YunTrail 使用教程</h2>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="icon-pill" id="btn-reopen-wizard">重新打开新手引导</button>
+          <button type="button" class="icon-pill" id="btn-close-guide">关闭 ✕</button>
+        </div>
+      </div>
+      <div class="guide-modal-body">
+        <nav class="guide-toc" id="guide-toc" aria-label="教程目录"></nav>
+        <div class="guide-articles" id="guide-articles" tabindex="0" role="region" aria-label="教程正文"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-Page Rename Modal -->
+  <div class="mini-modal-backdrop" id="rename-backdrop" role="dialog" aria-modal="true" aria-label="重命名路线">
+    <div class="mini-modal">
+      <div class="card-eyebrow"><strong>重命名路线</strong><span>修改名称</span></div>
+      <input class="art-input" id="rename-input" type="text" placeholder="给这条路线起个好记的名字">
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+        <button type="button" class="icon-pill" id="rename-cancel">取消</button>
+        <button type="button" class="icon-pill active" id="rename-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gentle Non-Blocking Task Mismatch Warning Modal -->
+  <div class="mini-modal-backdrop" id="mismatch-backdrop" role="dialog" aria-modal="true" aria-label="路线与当前任务不一致提醒">
+    <div class="mini-modal">
+      <div class="card-eyebrow"><strong>小提醒</strong><span>核对任务</span></div>
+      <h3>这条路线和当前任务好像不太一致</h3>
+      <p id="mismatch-message">这条路线原本对应的任务和现在选的好像不一样。如果只是名称差异，或者你确实想跑这条路线，点「仍要导入」就行。</p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+        <button type="button" class="icon-pill" id="mismatch-cancel">取消</button>
+        <button type="button" class="icon-pill active" id="mismatch-proceed">仍要导入</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="atelier-toast" id="atelier-toast" role="status"></div>
+
+  <dialog id="capture-dialog" class="atelier-card" aria-labelledby="capture-title">
+    <form id="capture-form">
+      <h2 id="capture-title">从抓包文本填入</h2>
+      <label class="field-label" for="capture-input">将抓包工具里复制的一整段请求文本粘贴在下面，系统会自动提取账号字段：</label>
+      <textarea id="capture-input" class="art-input mono" rows="8" required spellcheck="false" autocomplete="off"></textarea>
+      <p class="empty-hint" id="capture-status" role="status"></p>
+      <div class="control-row">
+        <button type="button" id="btn-close-capture" class="icon-pill">取消</button>
+        <button type="submit" class="icon-pill active">识别并填入表单</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="photo-face-dialog" class="atelier-card" aria-labelledby="photo-face-title">
+    <form method="dialog">
+      <h2 id="photo-face-title">选出你自己的人脸</h2>
+      <img id="photo-face-preview" alt="带编号和人脸框的照片预览">
+      <label class="field-label" for="photo-face-index">对照图片上的编号选择：</label>
+      <select id="photo-face-index" class="art-select" required></select>
+      <div class="control-row">
+        <button type="submit" class="icon-pill" value="cancel" formnovalidate>取消</button>
+        <button type="submit" class="icon-pill active" value="select">确认选择</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>window.LAUNCHER_KEY="__LAUNCHER_KEY__";</script>
+  <script src="/capture.js"></script>
+  <script src="/assets/leaflet/leaflet.js"></script>
+  <script src="/ui/atelier.js"></script>
+</body>
+</html>
