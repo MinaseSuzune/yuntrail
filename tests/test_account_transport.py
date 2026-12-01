@@ -27,10 +27,20 @@ class SchoolHandler(BaseHTTPRequestHandler):
             self.send_header('Location', '/redirected')
             self.end_headers()
             return
-        data = {
+        replies = getattr(self.server, 'replies', {
             '/m-api/run/getHomeRunInfo': {'cralist': [{'id': 42}]},
             '/m-api/run/listXnYearXqByStudentId': [{'key': '测试学期', 'value': 'test-term'}],
-        }[self.path]
+            '/m-api/run/crsReocordInfoList': {'rank': [{'rankList': [
+                {'id': 99, 'recordMileage': 2, 'duration': 600, 'recordStartTime': '2026-01-01 00:00:00'}
+            ]}]},
+        })
+        data = replies[self.path]
+        if (getattr(self.server, 'reject_tail', False) and self.path.endswith('/splitPointCheating') and
+                sum(path == self.path for path, _ in self.server.calls) == 3):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({'code': 500, 'msg': 'synthetic tail rejection'}).encode())
+            return
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps({'code': 200, 'data': data}).encode())
@@ -70,6 +80,14 @@ class AccountTransportTest(unittest.TestCase):
         result = account_service._selected_call(sys.executable, {'operation': 'post_json', 'text': self.config,
                                                 'route': '/run/getHomeRunInfo'})
         self.assertEqual(result['data']['cralist'], [{'id': 42}])
+
+    def test_default_history_term_can_be_queried_immediately(self):
+        history = account_service.HistoryService()
+        terms = history.terms(self.config)
+        records = history.records(self.config, terms['session_id'], terms['terms'][0]['key'])['records']
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['distance_km'], 2)
+        self.assertEqual(records[0]['date'], '2026-01-01')
 
     def test_http_account_redirect_does_not_forward_token(self):
         self.school.redirect = True

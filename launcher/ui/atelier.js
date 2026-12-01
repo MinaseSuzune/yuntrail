@@ -26,6 +26,8 @@
     routes: [],
     historyRecords: [],
     historyChecked: false,
+    historyLoading: false,
+    historyError: '',
     checkpoints: [],
     checkpointsRead: false,
     planLatLngs: [],
@@ -43,8 +45,6 @@
     cadenceJitter: 4,
     randomize: true,
     running: false,
-    wasRunning: false,
-    runStartedAtMs: 0,
     selectedPhotoFile: null,
     paused: false,
     soundEnabled: false,
@@ -486,6 +486,23 @@
 
   let lastFrameTs = performance.now();
 
+  function renderRunProgress() {
+    const wrap = document.getElementById('slim-progress-wrap');
+    if (!wrap) return;
+    wrap.classList.toggle('visible', state.running);
+    if (!state.running) return;
+    const progress = state.runtime.progress;
+    const percent = progress?.percent || 0;
+    const uploaded = progress?.uploaded_points || 0;
+    const total = progress?.point_count || 0;
+    cometT = total > 1 && uploaded > 0 ? (uploaded - 1) / (total - 1) : 0;
+    const fmtMS = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+    document.getElementById('mph-pct').textContent = `${percent.toFixed(1)}%`;
+    document.getElementById('mph-fill').style.width = `${percent}%`;
+    document.getElementById('mph-dist').textContent = `${(progress?.distance_km || 0).toFixed(2)} / ${(progress?.total_distance_km || 0).toFixed(2)} KM`;
+    document.getElementById('mph-time').textContent = `${fmtMS(progress?.route_time_s || 0)} / ${fmtMS(progress?.duration_s || 0)}`;
+  }
+
   function frame(now) {
     const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTs) / 1000));
     lastFrameTs = now;
@@ -496,33 +513,11 @@
     if (!state.paused) {
       animTime += dt * 0.85;
       const realDur = (state.planMeta && state.planMeta.durationSec > 30) ? state.planMeta.durationSec : 540;
-      if (state.running) {
-        if (!state.wasRunning || !state.runStartedAtMs) {
-          state.runStartedAtMs = Date.now();
-        }
-        const elapsedSec = Math.max(0, (Date.now() - state.runStartedAtMs) / 1000);
-        cometT = Math.min(1, elapsedSec / realDur);
-      } else {
+      if (!state.running) {
         cometT = ((cometT + dt * (4.0 / realDur)) % 1);
       }
-      state.wasRunning = state.running;
-      const mphEl = document.getElementById('slim-progress-wrap');
-      if (mphEl) {
-        const showHud = Boolean(state.running);
-        mphEl.classList.toggle('visible', showHud);
-        if (showHud) {
-          const pct = Math.min(100, cometT * 100);
-          const totalKm = (state.planMeta && state.planMeta.km > 0) ? state.planMeta.km : (currentRoute()?.km || 2.0);
-          const curKm = totalKm * cometT;
-          const elapsed = Math.floor(realDur * cometT);
-          const fmtMS = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-          document.getElementById('mph-pct').textContent = `${pct.toFixed(1)}%`;
-          document.getElementById('mph-fill').style.width = `${pct.toFixed(2)}%`;
-          document.getElementById('mph-dist').textContent = `${curKm.toFixed(2)} / ${totalKm.toFixed(2)} KM`;
-          document.getElementById('mph-time').textContent = `${fmtMS(elapsed)} / ${fmtMS(realDur)}`;
-        }
-      }
     }
+    renderRunProgress();
 
     if (state.viewMode === 'art') {
       const contourColor = cssVar('--canvas-contour');
@@ -1189,11 +1184,14 @@
     document.getElementById('status-halo').classList.toggle('running', Boolean(busy));
     document.getElementById('status-text').textContent = runtime.install?.running ? '正在装组件' : runtime.status;
     document.getElementById('launch-label').textContent = managed ? '停止任务' : '开始运行';
-    document.getElementById('btn-launch').disabled = Boolean(busy && !managed);
+    document.getElementById('btn-launch').disabled = Boolean(!managed && (busy || state.historyLoading));
     document.getElementById('term-stop').disabled = !runtime.running;
     for (const cid of ['select-task', 'select-route', 'btn-refresh-route', 'btn-refresh-cp', 'btn-sync-tasks-home', 'slider-jitter', 'slider-pace', 'slider-cadence', 'btn-save-run-cfg', 'btn-dry', 'inp-dist-min', 'inp-dist-max', 'btn-install-core', 'btn-install-photo', 'btn-check-env']) {
       const el = document.getElementById(cid);
       if (el) el.disabled = Boolean(busy);
+    }
+    for (const id of ['btn-load-history', 'btn-fetch-records', 'select-term']) {
+      document.getElementById(id).disabled = Boolean(busy || state.historyLoading);
     }
     document.querySelectorAll('[data-strategy]').forEach(btn => { btn.disabled = Boolean(busy); });
   }
@@ -1276,7 +1274,7 @@
       empty.className = 'atelier-card empty-hint';
       empty.style.gridColumn = '1 / -1';
       empty.textContent = state.selectedTaskId
-        ? '当前任务还没有路线。可以点右上角「导入本地路线」，或者「读取历史记录」挑一条。'
+        ? '当前任务还没有路线。可以导入本地路线，或从下方的历史记录里挑一条。'
         : '先在上面选一项跑步任务，导入的路线会放进这个任务里。';
       wall.append(empty);
     } else {
@@ -1359,14 +1357,19 @@
     }
 
     const histEl = document.getElementById('history-list');
+    document.getElementById('history-status').textContent = state.historyLoading ? '读取中…'
+      : state.historyError ? '读取失败' : '按学期查找';
     histEl.replaceChildren();
     if (!state.historyRecords.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-hint';
       empty.style.gridColumn = '1 / -1';
       empty.textContent = !accountReady() ? '保存账号资料后，即可查询历史跑步记录。'
+        : state.historyLoading ? '正在读取历史跑步记录…'
+        : state.historyError ? `${state.historyError} 可点击右上角「读取历史记录」重试。`
         : state.historyChecked ? '本次未查到可导入的记录。'
-        : '点击「读取历史记录」可按学期查找以往路线。';
+        : state.runtime.running ? '任务结束后会自动读取历史记录。'
+        : '进入本页后会自动读取历史记录。';
       histEl.append(empty);
     } else {
       state.historyRecords.forEach(rec => {
@@ -1388,6 +1391,7 @@
         impBtn.type = 'button';
         impBtn.className = 'icon-pill';
         impBtn.textContent = '导入';
+        impBtn.disabled = Boolean(state.historyLoading || state.runtime.running);
         impBtn.addEventListener('click', () => {
           const curTask = currentTask();
           const doImport = () => {
@@ -1539,6 +1543,7 @@
     });
     if (name !== 'stage' && state.viewMode === 'map') setViewMode('art');
     syncTerminalUI();
+    if (name === 'gallery') window.__LIVE_LOAD_HISTORY__?.();
   }
 
   document.querySelectorAll('.dock-item').forEach((btn, idx) => {
@@ -2096,6 +2101,9 @@
   let B = null;
   let cursor = 0;
   let historySessionId = '';
+  let historyVersion = 0;
+  let historyLoadPromise = null;
+  let historyLoadedAt = 0;
   let welcomeChecked = false;
   let actionPending = false;
   let installAnnouncement = '';
@@ -2228,13 +2236,9 @@
   }
 
   function applyRuntime(data) {
-    state.runtime = { running: Boolean(data.running), kind: data.kind || 'idle', status: data.status || '就绪', install: data.install };
-    state.running = data.kind === 'managed' && !data.dry_run;
-    if (state.running && typeof data.elapsed_s === 'number' && Number.isFinite(data.elapsed_s)) {
-      state.runStartedAtMs = Date.now() - Math.max(0, data.elapsed_s) * 1000;
-    } else if (!state.running) {
-      state.runStartedAtMs = 0;
-    }
+    state.runtime = { running: Boolean(data.running), kind: data.kind || 'idle', status: data.status || '就绪',
+                      install: data.install, progress: data.progress || null };
+    state.running = Boolean(data.running) && data.kind === 'managed' && !data.dry_run;
     renderRuntime();
     const install = data.install;
     if (install?.install_id) {
@@ -2246,14 +2250,18 @@
 
   function applyBootstrap(data, changed = '') {
     const initial = B === null;
-    const accountChanged = !initial && (B.config_sections?.User?.token !== data.config_sections?.User?.token ||
-      B.config_sections?.Yun?.school_id !== data.config_sections?.Yun?.school_id ||
-      B.config_sections?.Yun?.school_host !== data.config_sections?.Yun?.school_host ||
-      B.config_sections?.Yun?.yun_host !== data.config_sections?.Yun?.yun_host);
+    const accountChanged = !initial && (
+      JSON.stringify(B.config_sections?.User) !== JSON.stringify(data.config_sections?.User) ||
+      JSON.stringify(B.config_sections?.Yun) !== JSON.stringify(data.config_sections?.Yun));
     if (accountChanged) {
+      historyVersion += 1;
+      historyLoadPromise = null;
+      historyLoadedAt = 0;
       historySessionId = '';
       state.historyRecords = [];
       state.historyChecked = false;
+      state.historyLoading = false;
+      state.historyError = '';
       document.getElementById('select-term').replaceChildren(new Option('还没读取学期', ''));
     }
     B = data;
@@ -2371,6 +2379,7 @@
     if (data.command_preview && Array.isArray(data.command_preview.command)) {
       document.getElementById('cmd-preview').textContent = data.command_preview.command.join(' ');
     }
+    ensureHistoryLoaded();
   }
 
   function field(id) {
@@ -2443,6 +2452,7 @@
       showToast(err.message || String(err));
     } finally {
       actionPending = false;
+      ensureHistoryLoaded();
     }
   }
 
@@ -2692,8 +2702,10 @@
     }
   });
 
-  async function fetchTermRecords(termKey) {
-    const res = await api('/api/history/records', { session_id: historySessionId, term_key: termKey });
+  async function fetchTermRecords(termKey, silent = false, version = historyVersion) {
+    const session = historySessionId;
+    const res = await api('/api/history/records', { session_id: session, term_key: termKey });
+    if (version !== historyVersion || session !== historySessionId) return;
     state.historyRecords = (res.records || []).map(r => ({
       key: r.key,
       date: r.date || '',
@@ -2704,11 +2716,12 @@
     }));
     state.historyChecked = true;
     renderAll();
-    showToast(`查询到 ${state.historyRecords.length} 条历史记录`);
+    if (!silent) showToast(`查询到 ${state.historyRecords.length} 条历史记录`);
   }
 
-  intercept('btn-load-history', async () => {
+  async function loadHistory(version, silent) {
     const res = await api('/api/history/terms', {});
+    if (version !== historyVersion) return;
     historySessionId = res.session_id || '';
     state.historyRecords = [];
     const terms = res.terms || [];
@@ -2721,15 +2734,51 @@
       opt.value = t.key; opt.textContent = t.label || t.key;
       sel.append(opt);
     });
-    if (terms.length) await fetchTermRecords(terms[0].key);
+    if (terms.length) await fetchTermRecords(terms[0].key, silent, version);
     else {
       sel.append(new Option('没有可选学期', ''));
-      showToast('这个账号还没有可查询的学期。');
+      if (!silent) showToast('这个账号还没有可查询的学期。');
     }
-  });
+  }
+
+  async function ensureHistoryLoaded(force = false) {
+    if (!B?.readiness?.account || state.runtime.running || state.runtime.install?.running) return;
+    if (!force && (actionPending || (!state.selectedTaskId && state.chamber !== 'gallery'))) return;
+    if (historyLoadPromise) return historyLoadPromise;
+    if (!force && (state.historyError || (state.historyChecked && Date.now() - historyLoadedAt < 1800000))) return;
+    const version = historyVersion;
+    const startedAt = Date.now();
+    state.historyLoading = true;
+    state.historyError = '';
+    renderAll();
+    historyLoadPromise = (async () => {
+      try {
+        await loadHistory(version, !force);
+        if (version === historyVersion) historyLoadedAt = startedAt;
+      } catch (error) {
+        if (version === historyVersion) {
+          state.historyError = error.message || String(error);
+          if (force) showToast(state.historyError);
+        }
+      } finally {
+        if (version === historyVersion) {
+          historyLoadPromise = null;
+          state.historyLoading = false;
+          renderAll();
+        }
+      }
+    })();
+    return historyLoadPromise;
+  }
+
+  window.__LIVE_LOAD_HISTORY__ = () => ensureHistoryLoaded();
+  intercept('btn-load-history', () => ensureHistoryLoaded(true));
   intercept('btn-fetch-records', async () => {
     const term_key = document.getElementById('select-term').value;
-    if (!term_key) throw new Error('请先点击「读取历史记录」，再选择一个学期。');
+    if (!term_key) {
+      await ensureHistoryLoaded(true);
+      return;
+    }
     await fetchTermRecords(term_key);
   });
 
@@ -2809,6 +2858,7 @@
         appendTerminal(gap + res.events.map(ev => ev.text).join(''));
       }
       applyRuntime(res);
+      if (!res.running && state.chamber === 'gallery') ensureHistoryLoaded();
       const install = res.install;
       if (install?.install_id && !install.running && installAnnouncement !== install.install_id) {
         installAnnouncement = install.install_id;

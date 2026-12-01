@@ -481,7 +481,7 @@ def client_for(text, transport=None, login=False):
                 raise ValueError("账号资料还差：" + "、".join(missing) + "。请先到「账号与学校」保存后再查询。")
         return _SelectedPythonClient(selected, text)
     try:
-        from core.protocol import SportsApiClient, profile_from_conf, school_account_read_transport
+        from core.protocol import SportsApiClient, profile_from_conf, school_account_read_transport, school_transport
     except ImportError:
         raise SelectedEnvironmentError(_environment_message()) from None
     if not login:
@@ -490,6 +490,8 @@ def client_for(text, transport=None, login=False):
             raise ValueError('账号资料还差：' + '、'.join(missing) + '。请先到「账号与学校」保存后再查询。')
         if transport is None:
             transport = school_account_read_transport(school_host)
+    elif transport is None:
+        transport = school_transport(school_host, ())
     return SportsApiClient(profile_from_conf(conf), base_url=school_host,
                            transport=transport, timeout=(5, 18))
 

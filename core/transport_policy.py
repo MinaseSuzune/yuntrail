@@ -6,6 +6,10 @@ ACCOUNT_READ_ROUTES = frozenset((
     '/run/getHomeRunInfo', '/run/listXnYearXqByStudentId',
     '/run/crsReocordInfoList', '/run/crsReocordInfo',
 ))
+WORKOUT_ROUTES = ACCOUNT_READ_ROUTES | frozenset((
+    '/run/start', '/run/splitPointCheating', '/run/isStandard', '/run/finish',
+    '/run/appFace/runFaceInfoComparison',
+))
 
 
 class InsecureTransportError(ValueError):

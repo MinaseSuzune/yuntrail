@@ -50,7 +50,7 @@
         <div class="slim-progress-detail">
           <span id="mph-dist">0.00 / -- KM</span>
           <span class="slim-progress-pct" id="mph-pct">0.0%</span>
-          <span id="mph-time">00:00 / --:--</span>
+          <span id="mph-time" title="已上传轨迹时长 / 总轨迹时长">00:00 / --:--</span>
         </div>
       </div>
     </div>
@@ -335,7 +335,7 @@
               <div class="field-group full">
                 <label class="field-label" for="inp-school-host">学校接口地址</label>
                 <input class="art-input mono" id="inp-school-host" type="text" placeholder="http://.../m-api">
-                <span class="field-label">通过 HTTP 读取任务和历史时，Token 会以明文传输。</span>
+                <span class="field-label">通过 HTTP 读取资料或运行时，Token 会以明文传输。密码登录需要 HTTPS。</span>
               </div>
               <div class="field-group">
                 <label class="field-label" for="inp-yun-host">云运动接口</label>

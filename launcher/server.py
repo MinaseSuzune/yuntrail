@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 from route_plan import RoutePlanner
 from core.checkpoint import fetch_task as fetch_checkpoint_task, validate_route as validate_checkpoint_route, normalize_task as normalize_checkpoint_task
 from core.route_validation import DRY_ROUTE_REJECTED, DRY_ROUTE_UNCHECKED, validate_route_data
-from core.transport_policy import InsecureTransportError, require_https
+from core.transport_policy import InsecureTransportError, require_school_transport
 DATA = ROOT / '.launcher'
 CONFIG = PROJECT / 'config.ini'
 KEY = secrets.token_urlsafe(32)
@@ -51,6 +51,9 @@ PREFLIGHT_ACTIVE = False
 SHUTTING_DOWN = False
 JOB_DRY = False
 JOB_STARTED_MONO = None
+JOB_PROGRESS = None
+JOB_POINT_TIMES = []
+PROGRESS_BUFFER = ''
 SIGNAL_BUFFER = ''
 LOG = None
 SERVER = None
@@ -117,9 +120,30 @@ def save_ui(body):
         return state
 
 
+def update_progress(text):
+    global PROGRESS_BUFFER
+    PROGRESS_BUFFER += text
+    lines = PROGRESS_BUFFER.split('\n')
+    PROGRESS_BUFFER = lines.pop()[-4096:]
+    for line in lines:
+        match = re.fullmatch(r'\[进度\] (\d+)/(\d+) 点 \((\d+(?:\.\d+)?)%\) · (\d+(?:\.\d+)?) km · 等待 \d+(?:\.\d+)? 秒', line.strip())
+        if not match:
+            continue
+        uploaded, total = int(match[1]), int(match[2])
+        percent, mileage = float(match[3]), float(match[4])
+        if (total != JOB_PROGRESS['point_count'] or not JOB_PROGRESS['uploaded_points'] <= uploaded <= total or
+                not 0 <= percent <= 100 or not math.isfinite(mileage)):
+            continue
+        route_time = JOB_POINT_TIMES[uploaded - 1] - JOB_POINT_TIMES[0] if uploaded else 0
+        JOB_PROGRESS.update(uploaded_points=uploaded, percent=percent, distance_km=mileage,
+                            route_time_s=max(0, min(JOB_PROGRESS['duration_s'], route_time)))
+
+
 def emit(text):
     global SEQ, WAITING, SIGNAL_BUFFER, LOG
     with LOCK:
+        if JOB_ACTIVE and JOB_PROGRESS is not None:
+            update_progress(text)
         SEQ += 1
         EVENTS.append({'id': SEQ, 'text': text})
         if JOB_ACTIVE:
@@ -157,6 +181,7 @@ def runtime():
             'exit_code': TERMINAL.exit_code if shell_last else EXIT_CODE,
             'waiting': WAITING if JOB_ACTIVE else False, 'kind': kind,
             'dry_run': JOB_DRY if managed else False, 'elapsed_s': elapsed_s,
+            'progress': dict(JOB_PROGRESS) if JOB_PROGRESS is not None and not shell_last else None,
             'install': ENVIRONMENT.install_status(include_logs=False),
             'cwd': TERMINAL.cwd if shell_last else str(ROOT),
             'command': TERMINAL.command if shell_last else COMMAND,
@@ -1141,6 +1166,7 @@ def validate_run(settings, dry, text):
 
 def start_run(payload):
     global PREFLIGHT_ACTIVE, STATUS, EXIT_CODE, JOB_DRY, STOP_REQUESTED, LAST_KIND, COMMAND
+    global JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER
     dry = payload.get('dry_run', False)
     if not isinstance(dry, bool):
         raise ValueError('dry_run 必须是布尔值。')
@@ -1167,6 +1193,7 @@ def start_run(payload):
             raise ValueError('请更新打卡点并核对预览后再开始。')
         PREFLIGHT_ACTIVE, JOB_DRY, STOP_REQUESTED = True, dry, False
         LAST_KIND, STATUS, EXIT_CODE, COMMAND = 'managed', '正在核对启动条件', None, []
+        JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER = None, [], ''
 
     try:
         route = json.loads(Path(plan['path']).read_text(encoding='utf-8-sig'))
@@ -1174,7 +1201,7 @@ def start_run(payload):
         run_config = sections['Run']
         validate_route_data(route, split_count=int(run_config['split_count']), strides=run_config['strides'])
         if not dry:
-            require_https(sections['Yun']['school_host'])
+            require_school_transport(sections['Yun']['school_host'], allow_http=True)
             latest = read_checkpoints(settings, text, for_run=True)
             task = latest.get('task')
             if not task:
@@ -1216,6 +1243,7 @@ def start_run(payload):
 def _launch_process(settings, plan, dry):
     global PROC, STATUS, EXIT_CODE, WAITING, COMMAND, LOG, JOB_ACTIVE, JOB_STARTED_MONO
     global JOB_START_CURSOR, MANAGED_PROCESS_COMMAND, SIGNAL_BUFFER
+    global JOB_PROGRESS, JOB_POINT_TIMES
     with LOCK:
         folder = DATA / 'runs' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         folder.mkdir(parents=True)
@@ -1228,6 +1256,11 @@ def _launch_process(settings, plan, dry):
             raise ValueError('本次路线复制校验失败，未执行主程序')
         settings['prepared_route'] = {'id': plan['id'], 'path': str(copied),
                                       'sha256': plan['sha256'], 'source_name': plan['source_name']}
+        prepared = plan['prepared']
+        JOB_POINT_TIMES = list(prepared['point_times'])
+        JOB_PROGRESS = {'uploaded_points': 0, 'point_count': prepared['point_count'], 'percent': 0,
+                        'distance_km': 0, 'total_distance_km': prepared['distance_km'],
+                        'route_time_s': 0, 'duration_s': prepared['duration']}
         snapshot.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
         command = [settings['interpreter'], '-u', str(PROJECT / 'engine.py'), '--settings', str(snapshot), *cli(settings, dry)]
         MANAGED_PROCESS_COMMAND = command

@@ -22,7 +22,7 @@ import requests
 from gmssl import func, sm2
 from gmssl.sm3 import sm3_hash, sm3_kdf
 from gmssl.sm4 import SM4_DECRYPT, SM4_ENCRYPT, CryptSM4
-from core.transport_policy import ACCOUNT_READ_ROUTES, require_school_transport
+from core.transport_policy import ACCOUNT_READ_ROUTES, WORKOUT_ROUTES, require_school_transport
 
 logger = logging.getLogger("yuntrail.protocol")
 
@@ -466,15 +466,20 @@ def _get_session() -> requests.Session:
     return _SHARED_SESSION
 
 
-def _live_transport(url: str, data: str, headers: dict, timeout, *, http_read_urls=()) -> Any:
-    require_school_transport(url, allow_http=url in http_read_urls)
+def _live_transport(url: str, data: str, headers: dict, timeout, *, http_urls=()) -> Any:
+    require_school_transport(url, allow_http=url in http_urls)
     return _get_session().post(url=url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
 
 
+def school_transport(base_url, routes=WORKOUT_ROUTES):
+    # Bind legacy HTTP permissions to known URLs under the configured school.
+    require_school_transport(base_url, allow_http=True)
+    urls = frozenset(join_url(base_url, route) for route in routes)
+    return partial(_live_transport, http_urls=urls)
+
+
 def school_account_read_transport(base_url):
-    # Limit legacy HTTP to exact read URLs under the saved school endpoint.
-    urls = frozenset(join_url(base_url, route) for route in ACCOUNT_READ_ROUTES)
-    return partial(_live_transport, http_read_urls=urls)
+    return school_transport(base_url, ACCOUNT_READ_ROUTES)
 
 
 class SportsApiClient:
@@ -494,7 +499,7 @@ class SportsApiClient:
     ):
         self.profile = profile
         self.base_url = base_url
-        self.transport = transport or _live_transport
+        self.transport = transport or school_transport(base_url)
         self.rng = rng
         self._now = now or (lambda: int(time.time()))
         self.now = self._now

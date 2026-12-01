@@ -24,7 +24,7 @@ if str(_ROOT_DIR) not in sys.path:
 from core import checkpoint, drift, face_guard, protocol
 from core.face_guard import FaceRunStopError
 from core.route_validation import DRY_ROUTE_REJECTED, DRY_ROUTE_UNCHECKED, validate_route_data
-from core.transport_policy import InsecureTransportError, require_https
+from core.transport_policy import InsecureTransportError, require_school_transport
 from core.protocol import (
     BusinessException,
     DecodeException,
@@ -478,6 +478,12 @@ class WorkoutSession:
         )
         self.emit("  [分段响应] " + json.dumps({"code": obj.get("code"), "msg": obj.get("msg")}, ensure_ascii=False))
 
+    def _report_progress(self, uploaded: int, total: int, wait_s: float) -> None:
+        point = self._route_data['data']['pointsList'][uploaded - 1]
+        km_now = float(point['runMileage']) / 1000.0
+        percent = uploaded * 100.0 / total
+        self.emit(f"[进度] {uploaded}/{total} 点 ({percent:.1f}%) · {km_now:.2f} km · 等待 {wait_s:.2f} 秒")
+
     def execute_route(self, route_obj: dict, *, offline_checkpoint_task: Optional[dict] = None) -> dict:
         check = self.validate_route(route_obj, offline_checkpoint_task=offline_checkpoint_task)
         if not self._started:
@@ -507,12 +513,10 @@ class WorkoutSession:
                 self.send_split_batch(batch)
                 uploaded += len(batch)
                 self._last_confirmed_mileage_m = int(float(batch[-1]["runMileage"]))
+                sleep_s = total_duration / total_points * split_size
+                self._report_progress(uploaded, total_points, sleep_s)
                 for item in batch:
                     self._on_point_mileage(float(item["runMileage"]))
-                sleep_s = total_duration / total_points * split_size
-                km_now = float(batch[-1]["runMileage"]) / 1000.0
-                pct = uploaded * 100.0 / total_points
-                self.emit(f"[进度] {uploaded}/{total_points} 点 ({pct:.1f}%) · {km_now:.2f} km · 等待 {sleep_s:.2f} 秒")
                 self.client.sleep(sleep_s)
                 batch = []
 
@@ -573,6 +577,8 @@ class WorkoutSession:
             self.send_split_batch(self._pending_tail_points)
             self._last_confirmed_mileage_m = int(float(self._pending_tail_points[-1]["runMileage"]))
             self._pending_tail_points = []
+            point_count = len(data_section['pointsList'])
+            self._report_progress(point_count, point_count, 0)
         self.emit("[结束链] 正在提交 finish 结束信号...")
         resp = self.client.post_json("/run/finish", json.dumps(finish_body), raise_on_business_code=True)
         self.emit("  [结束响应] " + json.dumps(redact(resp), ensure_ascii=False))
@@ -765,7 +771,7 @@ def run_cli(argv: Optional[List[str]] = None, emit: Callable[[str], None] = prin
     if not task_id:
         raise ValueError("尚未选定跑步任务 ID，请先在工作台选择任务。")
     try:
-        require_https(settings.school_host)
+        require_school_transport(settings.school_host, allow_http=True)
     except InsecureTransportError as exc:
         emit("[失败] " + str(exc))
         return 1
