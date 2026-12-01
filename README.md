@@ -36,4 +36,4 @@ YunTrail 是一个面向 Windows x64 的云运动本地网页工作台，可用�
 
 ## 致谢与灵感来源
 
-本项目在设计与交互流程上受到 Zirconium233 与各位贡献者维护的 [yunForNewVersion](https://github.com/Zirconium233/yunForNewVersion/tree/develop) 启发。如果你对轨迹生成有更精细、更丰富的定制需求，推荐直接使用原项目——原项目的轨迹生成算法更加好用。
+本项目在设计与交互流程上受到 Zirconium233 与各位贡献者维护的 [yunForNewVersion](https://github.com/Zirconium233/yunForNewVersion/tree/develop) 启发。如果你对轨迹生成有更精细、更丰富的定制需求，推荐直接使用该项目。
