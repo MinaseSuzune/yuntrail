@@ -16,7 +16,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
-from core.transport_policy import InsecureTransportError, require_https
+from core.transport_policy import ACCOUNT_READ_ROUTES, InsecureTransportError, require_school_transport
 
 FIELDS = ('token', 'device_id', 'device_name', 'sys_edition', 'sys_version')
 DATA_FIELDS = ('duration', 'recordMileage', 'recodeCadence', 'recodePace',
@@ -360,8 +360,6 @@ def config(text):
 # Account requests must use the same interpreter as execution/photo tools.
 # Configuration and passwords travel only over stdin, never command arguments.
 _interpreter_provider = None
-_READ_ROUTES = frozenset(('/run/getHomeRunInfo', '/run/listXnYearXqByStudentId',
-                          '/run/crsReocordInfoList', '/run/crsReocordInfo'))
 
 
 class SelectedEnvironmentError(ValueError):
@@ -435,7 +433,7 @@ class _SelectedPythonClient:
         self.text = text
 
     def post_json(self, route, body='', **options):
-        if route not in _READ_ROUTES or set(options)-{'raise_on_business_code'}:
+        if route not in ACCOUNT_READ_ROUTES or set(options)-{'raise_on_business_code'}:
             raise ValueError('Unsupported account operation')
         interpreter = _selected_interpreter() or self.interpreter
         return _selected_call(interpreter, {'operation':'post_json', 'text':self.text,
@@ -453,7 +451,7 @@ def _selected_runtime_main():
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             if payload.get('operation') == 'post_json':
                 route, options = payload['route'], payload.get('options', {})
-                if route not in _READ_ROUTES or set(options)-{'raise_on_business_code'}:
+                if route not in ACCOUNT_READ_ROUTES or set(options)-{'raise_on_business_code'}:
                     raise ValueError('Unsupported account operation')
                 result = client_for(payload['text']).post_json(route, payload.get('body', ''), **options)
             elif payload.get('operation') == 'login':
@@ -472,8 +470,9 @@ def _selected_runtime_main():
 
 def client_for(text, transport=None, login=False):
     conf = config(text)
+    school_host = conf.get('Yun', 'school_host')
     if transport is None:
-        require_https(conf.get('Yun', 'school_host'))
+        require_school_transport(school_host, allow_http=not login)
     selected = _selected_interpreter() if transport is None else None
     if selected is not None:
         if not login:
@@ -482,14 +481,16 @@ def client_for(text, transport=None, login=False):
                 raise ValueError("账号资料还差：" + "、".join(missing) + "。请先到「账号与学校」保存后再查询。")
         return _SelectedPythonClient(selected, text)
     try:
-        from core.protocol import SportsApiClient, profile_from_conf
+        from core.protocol import SportsApiClient, profile_from_conf, school_account_read_transport
     except ImportError:
         raise SelectedEnvironmentError(_environment_message()) from None
     if not login:
         missing = [name for name in FIELDS if not conf.get('User', name, fallback='').strip()]
         if missing:
             raise ValueError('账号资料还差：' + '、'.join(missing) + '。请先到「账号与学校」保存后再查询。')
-    return SportsApiClient(profile_from_conf(conf), base_url=conf.get('Yun', 'school_host'),
+        if transport is None:
+            transport = school_account_read_transport(school_host)
+    return SportsApiClient(profile_from_conf(conf), base_url=school_host,
                            transport=transport, timeout=(5, 18))
 
 
@@ -512,7 +513,7 @@ class AccountRequestError(ValueError):
     """Safe request classification: never carries upstream bodies or credentials."""
     def __init__(self, kind, route, code=None):
         self.kind = kind
-        self.route = route if route in _READ_ROUTES else ''
+        self.route = route if route in ACCOUNT_READ_ROUTES else ''
         text_code = str(code) if not isinstance(code, bool) else ''
         self.code = int(text_code) if re.fullmatch(r'\d{1,6}', text_code) else None
         key = {'server': 'request_server_error', 'auth': 'request_auth_error',

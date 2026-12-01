@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 from route_plan import RoutePlanner
 from core.checkpoint import fetch_task as fetch_checkpoint_task, validate_route as validate_checkpoint_route, normalize_task as normalize_checkpoint_task
 from core.route_validation import DRY_ROUTE_REJECTED, DRY_ROUTE_UNCHECKED, validate_route_data
-from core.transport_policy import InsecureTransportError
+from core.transport_policy import InsecureTransportError, require_https
 DATA = ROOT / '.launcher'
 CONFIG = PROJECT / 'config.ini'
 KEY = secrets.token_urlsafe(32)
@@ -1170,9 +1170,11 @@ def start_run(payload):
 
     try:
         route = json.loads(Path(plan['path']).read_text(encoding='utf-8-sig'))
-        run_config = parse_config(text)['Run']
+        sections = parse_config(text)
+        run_config = sections['Run']
         validate_route_data(route, split_count=int(run_config['split_count']), strides=run_config['strides'])
         if not dry:
+            require_https(sections['Yun']['school_host'])
             latest = read_checkpoints(settings, text, for_run=True)
             task = latest.get('task')
             if not task:

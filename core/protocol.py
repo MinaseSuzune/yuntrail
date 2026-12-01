@@ -14,6 +14,7 @@ import uuid as _uuid_module
 import zlib
 from base64 import b64decode, b64encode
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -21,7 +22,7 @@ import requests
 from gmssl import func, sm2
 from gmssl.sm3 import sm3_hash, sm3_kdf
 from gmssl.sm4 import SM4_DECRYPT, SM4_ENCRYPT, CryptSM4
-from core.transport_policy import require_https
+from core.transport_policy import ACCOUNT_READ_ROUTES, require_school_transport
 
 logger = logging.getLogger("yuntrail.protocol")
 
@@ -465,9 +466,15 @@ def _get_session() -> requests.Session:
     return _SHARED_SESSION
 
 
-def _live_transport(url: str, data: str, headers: dict, timeout) -> Any:
-    require_https(url)
+def _live_transport(url: str, data: str, headers: dict, timeout, *, http_read_urls=()) -> Any:
+    require_school_transport(url, allow_http=url in http_read_urls)
     return _get_session().post(url=url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
+
+
+def school_account_read_transport(base_url):
+    # Limit legacy HTTP to exact read URLs under the saved school endpoint.
+    urls = frozenset(join_url(base_url, route) for route in ACCOUNT_READ_ROUTES)
+    return partial(_live_transport, http_read_urls=urls)
 
 
 class SportsApiClient:
