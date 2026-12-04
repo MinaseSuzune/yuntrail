@@ -45,6 +45,7 @@
     cadenceJitter: 4,
     randomize: true,
     running: false,
+    progressAnimation: null,
     selectedPhotoFile: null,
     paused: false,
     soundEnabled: false,
@@ -334,6 +335,8 @@
   let leafMap = null;
   let leafTileLayer = null;
   let leafLayerGroup = null;
+  let leafRunner = null;
+  let leafRunnerPoints = [];
 
   function applyTileProvider() {
     if (!leafMap) return;
@@ -355,12 +358,14 @@
   function syncLeafletRoute() {
     if (!leafMap || !leafLayerGroup) return;
     leafLayerGroup.clearLayers();
+    leafRunner = null;
     const lls = activeLatLngs();
     const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#B83A2A';
     const jade = getComputedStyle(document.documentElement).getPropertyValue('--jade').trim() || '#3F6E65';
 
     const bounds = L.latLngBounds([]);
     const mappedLLs = lls.map(pt => mapCoord(pt[0], pt[1]));
+    leafRunnerPoints = mappedLLs;
     if (mappedLLs.length >= 2) {
       L.polyline(mappedLLs, { color: accent, weight: 4, opacity: 0.92, lineJoin: 'round' }).addTo(leafLayerGroup);
       L.circleMarker(mappedLLs[0], { radius: 5, color: jade, fillColor: jade, fillOpacity: 1 }).bindTooltip('起点').addTo(leafLayerGroup);
@@ -462,7 +467,7 @@
     const n = pts.length;
     if (n === 0) return null;
     if (n === 1) return pts[0];
-    const t = state.running ? Math.max(0, Math.min(1, tNorm)) : ((tNorm % 1) + 1) % 1;
+    const t = state.running || state.progressAnimation ? Math.max(0, Math.min(1, tNorm)) : ((tNorm % 1) + 1) % 1;
     const f = t * (n - 1);
     const i = Math.floor(f);
     const frac = f - i;
@@ -486,21 +491,71 @@
 
   let lastFrameTs = performance.now();
 
-  function renderRunProgress() {
+  function sampleRunProgress(now = performance.now()) {
+    const motion = state.progressAnimation;
+    if (!motion) return null;
+    const elapsed = motion.frozenMs ?? (now - motion.startedAt);
+    const t = motion.durationMs > 0 ? Math.max(0, Math.min(1, elapsed / motion.durationMs)) : 1;
+    const position = {...motion.target};
+    for (const key of ['uploaded_points', 'distance_km', 'route_time_s']) {
+      position[key] = motion.from[key] + (motion.target[key] - motion.from[key]) * t;
+    }
+    position.percent = position.point_count ? position.uploaded_points * 100 / position.point_count : 0;
+    return position;
+  }
+
+  function syncRunProgress(data, now = performance.now()) {
+    const target = data.progress;
+    if (!target || data.kind === 'shell' || data.dry_run) {
+      state.progressAnimation = null;
+      return;
+    }
+    const runId = data.job_start_cursor;
+    const key = `${runId}:${target.uploaded_points}`;
+    const old = state.progressAnimation;
+    const failed = !data.running && data.exit_code !== 0;
+    if (old?.key === key) {
+      if (failed && old.frozenMs == null) old.frozenMs = Math.max(0, now - old.startedAt);
+      return;
+    }
+    const animation = target.animation;
+    const ageMs = (animation?.elapsed_s || 0) * 1000;
+    const durationMs = (animation?.duration_s || 0) * 1000;
+    const continuing = Boolean(old && old.runId === runId);
+    state.progressAnimation = {
+      key, runId,
+      from: continuing ? sampleRunProgress(now) : (animation?.from || target),
+      target,
+      startedAt: continuing ? now : now - ageMs,
+      durationMs: continuing ? Math.max(250, durationMs - ageMs) : durationMs,
+      frozenMs: (failed || animation?.frozen) ? (continuing ? 0 : ageMs) : null,
+    };
+  }
+
+  function renderRunProgress(now = performance.now()) {
     const wrap = document.getElementById('slim-progress-wrap');
     if (!wrap) return;
-    wrap.classList.toggle('visible', state.running);
-    if (!state.running) return;
-    const progress = state.runtime.progress;
+    if (state.progressAnimation?.target.plan_id && state.planMeta?.id !== state.progressAnimation.target.plan_id) {
+      state.progressAnimation = null;
+    }
+    const progress = sampleRunProgress(now);
+    const visible = Boolean(state.running || progress);
+    wrap.classList.toggle('visible', visible);
+    if (!visible) return;
     const percent = progress?.percent || 0;
     const uploaded = progress?.uploaded_points || 0;
     const total = progress?.point_count || 0;
-    cometT = total > 1 && uploaded > 0 ? (uploaded - 1) / (total - 1) : 0;
+    cometT = total > 1 ? Math.max(0, (uploaded - 1) / (total - 1)) : 0;
     const fmtMS = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-    document.getElementById('mph-pct').textContent = `${percent.toFixed(1)}%`;
-    document.getElementById('mph-fill').style.width = `${percent}%`;
-    document.getElementById('mph-dist').textContent = `${(progress?.distance_km || 0).toFixed(2)} / ${(progress?.total_distance_km || 0).toFixed(2)} KM`;
-    document.getElementById('mph-time').textContent = `${fmtMS(progress?.route_time_s || 0)} / ${fmtMS(progress?.duration_s || 0)}`;
+    document.getElementById('mph-fill').style.transform = `scaleX(${percent / 100})`;
+    for (const [id, text] of [
+      ['mph-pct', `${percent.toFixed(1)}%`],
+      ['mph-dist', `${(progress?.distance_km || 0).toFixed(2)} / ${(progress?.total_distance_km || 0).toFixed(2)} KM`],
+      ['mph-time', `${fmtMS(progress?.route_time_s || 0)} / ${fmtMS(progress?.duration_s || 0)}`],
+    ]) {
+      const element = document.getElementById(id);
+      if (element.textContent !== text) element.textContent = text;
+    }
   }
 
   function frame(now) {
@@ -513,11 +568,26 @@
     if (!state.paused) {
       animTime += dt * 0.85;
       const realDur = (state.planMeta && state.planMeta.durationSec > 30) ? state.planMeta.durationSec : 540;
-      if (!state.running) {
+      if (!state.running && !state.progressAnimation) {
         cometT = ((cometT + dt * (4.0 / realDur)) % 1);
       }
     }
-    renderRunProgress();
+    renderRunProgress(now);
+    if (state.viewMode === 'map' && leafRunnerPoints.length > 1) {
+      if (state.running || state.progressAnimation) {
+        const position = sampleAt(leafRunnerPoints, cometT);
+        if (!leafRunner) {
+          leafRunner = L.circleMarker(position, {
+            radius: 7, color: '#fff', weight: 2, fillColor: cssVar('--accent'), fillOpacity: 1,
+            className: 'run-position-marker',
+          }).bindTooltip('当前位置').addTo(leafLayerGroup);
+        }
+        leafRunner.setLatLng(position);
+      } else if (leafRunner) {
+        leafLayerGroup.removeLayer(leafRunner);
+        leafRunner = null;
+      }
+    }
 
     if (state.viewMode === 'art') {
       const contourColor = cssVar('--canvas-contour');
@@ -648,11 +718,13 @@
 
       if (projector && (lls.length >= 2 || state.checkpoints.length > 0)) {
         const jAmp = state.jitter * 0.75;
-        const step = Math.max(1, Math.floor(lls.length / 260));
+        const step = Math.max(1, Math.ceil((lls.length - 1) / 260));
         const screenPts = [];
-        for (let i = 0; i < lls.length; i += step) {
-          const p = projector(lls[i][0], lls[i][1], W, H, artZoom, artPanX, artPanY);
-          const phase = i * 0.18 + state.seed * 2.1;
+        const segments = Math.ceil((lls.length - 1) / step);
+        for (let i = 0; i <= segments; i++) {
+          const index = Math.min(lls.length - 1, i * step);
+          const p = projector(lls[index][0], lls[index][1], W, H, artZoom, artPanX, artPanY);
+          const phase = index * 0.18 + state.seed * 2.1;
           screenPts.push([
             p[0] + Math.sin(phase * 1.4 + animTime * 0.45) * jAmp,
             p[1] + Math.cos(phase * 1.1 - animTime * 0.38) * jAmp
@@ -2072,7 +2144,7 @@
   }
 
   window.__YUNTRAIL_ATELIER__ = {
-    state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderRuntime, renderGuideModal, showToast, appendTerminal, switchChamber
+    state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderRuntime, renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress
   };
 
   renderAll();
@@ -2096,7 +2168,7 @@
   const hook = window.__YUNTRAIL_ATELIER__;
   if (!hook) return;
   const { state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderRuntime,
-    renderGuideModal, showToast, appendTerminal, switchChamber } = hook;
+    renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress } = hook;
 
   let B = null;
   let cursor = 0;
@@ -2239,6 +2311,7 @@
     state.runtime = { running: Boolean(data.running), kind: data.kind || 'idle', status: data.status || '就绪',
                       install: data.install, progress: data.progress || null };
     state.running = Boolean(data.running) && data.kind === 'managed' && !data.dry_run;
+    syncRunProgress(data);
     renderRuntime();
     const install = data.install;
     if (install?.install_id) {
@@ -2322,6 +2395,7 @@
     state.planLatLngs = extractPlanLatLngs(plan);
     state.originalLatLngs = extractOriginalLatLngs(plan);
     state.planMeta = prep ? {
+      id: plan.id,
       km: Number(prep.distance_km || 0),
       pace: formatPace(prep.pace),
       paceSec: Number(prep.pace) * 60,
@@ -2720,6 +2794,8 @@
   }
 
   async function loadHistory(version, silent) {
+    const sel = document.getElementById('select-term');
+    const previousTerm = sel.selectedOptions?.[0]?.dataset.termIdentity;
     const res = await api('/api/history/terms', {});
     if (version !== historyVersion) return;
     historySessionId = res.session_id || '';
@@ -2727,14 +2803,19 @@
     const terms = res.terms || [];
     state.historyChecked = !terms.length;
     renderAll();
-    const sel = document.getElementById('select-term');
     sel.replaceChildren();
+    let selected = terms[0];
     terms.forEach(t => {
       const opt = document.createElement('option');
       opt.value = t.key; opt.textContent = t.label || t.key;
+      opt.dataset.termIdentity = JSON.stringify([t.label, t.period]);
+      if (opt.dataset.termIdentity === previousTerm) selected = t;
       sel.append(opt);
     });
-    if (terms.length) await fetchTermRecords(terms[0].key, silent, version);
+    if (selected) {
+      sel.value = selected.key;
+      await fetchTermRecords(selected.key, silent, version);
+    }
     else {
       sel.append(new Option('没有可选学期', ''));
       if (!silent) showToast('这个账号还没有可查询的学期。');
@@ -2745,6 +2826,7 @@
     if (!B?.readiness?.account || state.runtime.running || state.runtime.install?.running) return;
     if (!force && (actionPending || (!state.selectedTaskId && state.chamber !== 'gallery'))) return;
     if (historyLoadPromise) return historyLoadPromise;
+    if (state.historyLoading) return;
     if (!force && (state.historyError || (state.historyChecked && Date.now() - historyLoadedAt < 1800000))) return;
     const version = historyVersion;
     const startedAt = Date.now();
@@ -2773,14 +2855,34 @@
 
   window.__LIVE_LOAD_HISTORY__ = () => ensureHistoryLoaded();
   intercept('btn-load-history', () => ensureHistoryLoaded(true));
-  intercept('btn-fetch-records', async () => {
+  async function querySelectedTerm() {
     const term_key = document.getElementById('select-term').value;
-    if (!term_key) {
+    if (!term_key || !historySessionId || Date.now() - historyLoadedAt >= 1800000) {
       await ensureHistoryLoaded(true);
       return;
     }
-    await fetchTermRecords(term_key);
-  });
+    state.historyLoading = true;
+    state.historyError = '';
+    const version = historyVersion;
+    renderAll();
+    try {
+      await fetchTermRecords(term_key, false, version);
+    } catch (error) {
+      if (version === historyVersion) {
+        state.historyRecords = [];
+        state.historyChecked = false;
+        state.historyError = error.message || String(error);
+        throw error;
+      }
+    } finally {
+      if (version === historyVersion) {
+        state.historyLoading = false;
+        renderAll();
+      }
+    }
+  }
+  intercept('btn-fetch-records', querySelectedTerm);
+  intercept('select-term', querySelectedTerm, 'change');
 
   intercept('btn-undo-delete', async () => {
     const op = B?.delete_operations?.[0];

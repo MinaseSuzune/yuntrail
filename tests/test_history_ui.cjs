@@ -7,7 +7,9 @@ const source = fs.readFileSync(path.join(__dirname, '../launcher/ui/atelier.js')
 const calls = [];
 const state = {chamber: 'gallery', selectedTaskId: '42', historyRecords: [], historyChecked: false,
                historyLoading: false, historyError: '', runtime: {running: false}};
-const select = {options: [], replaceChildren() { this.options = []; }, append(option) { this.options.push(option); }};
+const select = {options: [], value: '',
+  get selectedOptions() { return this.options.filter(option => option.value === this.value); },
+  replaceChildren() { this.options = []; }, append(option) { this.options.push(option); }};
 let reply = async (url, data) => {
   if (url === '/api/account/select-task') return {settings: {selected_task_id: data.task_id}};
   if (url === '/api/history/terms') return {session_id: 'test-session', terms: [{key: 'term-1', label: '测试学期'}]};
@@ -20,11 +22,11 @@ const context = vm.createContext({
   renderAll() {}, showToast() {}, formatDuration() { return ''; },
   applyBootstrap(data) { state.selectedTaskId = data.settings.selected_task_id; },
   window: {}, syncTerminalUI() {}, setViewMode() {},
-  Option: function (label, value) { this.textContent = label; this.value = value; },
-  document: {getElementById() { return select; }, createElement() { return {}; }, querySelectorAll() { return []; }},
+  Option: function (label, value) { this.textContent = label; this.value = value; this.dataset = {}; },
+  document: {getElementById() { return select; }, createElement() { return {dataset: {}}; }, querySelectorAll() { return []; }},
   async api(url, data) { calls.push([url, data]); return reply(url, data); },
 });
-for (const name of ['fetchTermRecords', 'loadHistory', 'ensureHistoryLoaded', 'switchChamber', 'selectTask', 'runAction']) {
+for (const name of ['fetchTermRecords', 'loadHistory', 'ensureHistoryLoaded', 'querySelectedTerm', 'switchChamber', 'selectTask', 'runAction']) {
   const definition = source.match(new RegExp(`  (?:async )?function ${name}\\([^]*?\\n  \\}`));
   assert.ok(definition, `${name} must exist in the live UI`);
   vm.runInContext(definition[0], context);
@@ -43,13 +45,27 @@ async function run() {
   await vm.runInContext('ensureHistoryLoaded(true)', context);
   assert.equal(calls.length, 5, 'manual refresh still queries the server');
 
+  select.options.push({value: 'old-term-2', textContent: '第二学期', dataset: {termIdentity: JSON.stringify(['第二学期', 'test-period'])}});
+  select.value = 'old-term-2';
+  reply = async (url) => url === '/api/history/terms'
+    ? {session_id: 'refreshed-session', terms: [{key: 'new-term-1', label: '第一学期'},
+        {key: 'new-term-2', label: '第二学期', period: 'test-period'}]}
+    : {records: [{key: 'second-term-record', distance_km: 3}]};
+  await vm.runInContext('ensureHistoryLoaded(true)', context);
+  assert.equal(select.value, 'new-term-2', 'refresh preserves the chosen semester despite new opaque keys');
+  await vm.runInContext('querySelectedTerm()', context);
+  assert.equal(calls.at(-1)[1].term_key, 'new-term-2');
+  assert.equal(state.historyRecords[0].key, 'second-term-record');
+  assert.equal(state.historyLoading, false);
+
   vm.runInContext('historyLoadedAt = 0', context);
   let resume;
   reply = () => new Promise(resolve => { resume = resolve; });
+  const beforeDuplicate = calls.length;
   const first = vm.runInContext('ensureHistoryLoaded()', context);
   const duplicate = vm.runInContext('ensureHistoryLoaded()', context);
   assert.equal(state.historyLoading, true);
-  assert.equal(calls.length, 6, 'repeated entry does not duplicate in-flight requests');
+  assert.equal(calls.length, beforeDuplicate + 1, 'repeated entry does not duplicate in-flight requests');
   vm.runInContext('historyVersion += 1; historySessionId = "new-account"; state.historyRecords = []', context);
   resume({session_id: 'old-account', terms: [{key: 'old-term'}]});
   await Promise.all([first, duplicate]);
@@ -79,6 +95,7 @@ async function run() {
   await vm.runInContext('ensureHistoryLoaded()', context);
   assert.equal(calls.length, count, 'incomplete accounts do not query history');
   assert.match(source, /if \(name === 'gallery'\) window\.__LIVE_LOAD_HISTORY__\?\.\(\)/);
+  assert.match(source, /intercept\('select-term', querySelectedTerm, 'change'\)/);
   console.log('Automatic history loading, cache reuse, retry, request deduplication, and stale-account isolation passed.');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

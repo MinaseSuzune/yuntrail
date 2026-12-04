@@ -54,6 +54,8 @@ JOB_STARTED_MONO = None
 JOB_PROGRESS = None
 JOB_POINT_TIMES = []
 PROGRESS_BUFFER = ''
+PROGRESS_UPDATED_MONO = None
+PROGRESS_FROZEN_AGE = None
 SIGNAL_BUFFER = ''
 LOG = None
 SERVER = None
@@ -121,19 +123,23 @@ def save_ui(body):
 
 
 def update_progress(text):
-    global PROGRESS_BUFFER
+    global PROGRESS_BUFFER, PROGRESS_UPDATED_MONO, PROGRESS_FROZEN_AGE
     PROGRESS_BUFFER += text
     lines = PROGRESS_BUFFER.split('\n')
     PROGRESS_BUFFER = lines.pop()[-4096:]
     for line in lines:
-        match = re.fullmatch(r'\[进度\] (\d+)/(\d+) 点 \((\d+(?:\.\d+)?)%\) · (\d+(?:\.\d+)?) km · 等待 \d+(?:\.\d+)? 秒', line.strip())
+        match = re.fullmatch(r'\[进度\] (\d+)/(\d+) 点 \((\d+(?:\.\d+)?)%\) · (\d+(?:\.\d+)?) km · 等待 (\d+(?:\.\d+)?) 秒', line.strip())
         if not match:
             continue
         uploaded, total = int(match[1]), int(match[2])
         percent, mileage = float(match[3]), float(match[4])
-        if (total != JOB_PROGRESS['point_count'] or not JOB_PROGRESS['uploaded_points'] <= uploaded <= total or
+        if (total != JOB_PROGRESS['point_count'] or not JOB_PROGRESS['uploaded_points'] < uploaded <= total or
                 not 0 <= percent <= 100 or not math.isfinite(mileage)):
             continue
+        previous = {key: JOB_PROGRESS[key] for key in ('uploaded_points', 'distance_km', 'route_time_s')}
+        JOB_PROGRESS['animation'] = {'from': previous, 'duration_s': max(.25, float(match[5]))}
+        PROGRESS_UPDATED_MONO = time.monotonic()
+        PROGRESS_FROZEN_AGE = None
         route_time = JOB_POINT_TIMES[uploaded - 1] - JOB_POINT_TIMES[0] if uploaded else 0
         JOB_PROGRESS.update(uploaded_points=uploaded, percent=percent, distance_km=mileage,
                             route_time_s=max(0, min(JOB_PROGRESS['duration_s'], route_time)))
@@ -177,11 +183,18 @@ def runtime():
     kind = 'managed' if managed else 'shell' if TERMINAL is not None and TERMINAL.busy else 'idle'
     shell_last = LAST_KIND == 'shell' and TERMINAL is not None and not managed
     elapsed_s = round(max(0.0, time.monotonic() - JOB_STARTED_MONO), 2) if JOB_STARTED_MONO is not None else 0.0
+    progress = dict(JOB_PROGRESS) if JOB_PROGRESS is not None and not shell_last else None
+    if progress is not None and 'animation' in progress:
+        animation = progress['animation']
+        age = PROGRESS_FROZEN_AGE if PROGRESS_FROZEN_AGE is not None else time.monotonic() - PROGRESS_UPDATED_MONO
+        progress['animation'] = {**animation, 'from': dict(animation['from']),
+                                 'elapsed_s': min(animation['duration_s'], max(0, age)),
+                                 'frozen': PROGRESS_FROZEN_AGE is not None}
     return {'running': running(), 'status': TERMINAL.status if shell_last else STATUS,
             'exit_code': TERMINAL.exit_code if shell_last else EXIT_CODE,
             'waiting': WAITING if JOB_ACTIVE else False, 'kind': kind,
             'dry_run': JOB_DRY if managed else False, 'elapsed_s': elapsed_s,
-            'progress': dict(JOB_PROGRESS) if JOB_PROGRESS is not None and not shell_last else None,
+            'progress': progress,
             'install': ENVIRONMENT.install_status(include_logs=False),
             'cwd': TERMINAL.cwd if shell_last else str(ROOT),
             'command': TERMINAL.command if shell_last else COMMAND,
@@ -1167,6 +1180,7 @@ def validate_run(settings, dry, text):
 def start_run(payload):
     global PREFLIGHT_ACTIVE, STATUS, EXIT_CODE, JOB_DRY, STOP_REQUESTED, LAST_KIND, COMMAND
     global JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER
+    global PROGRESS_UPDATED_MONO, PROGRESS_FROZEN_AGE
     dry = payload.get('dry_run', False)
     if not isinstance(dry, bool):
         raise ValueError('dry_run 必须是布尔值。')
@@ -1194,6 +1208,7 @@ def start_run(payload):
         PREFLIGHT_ACTIVE, JOB_DRY, STOP_REQUESTED = True, dry, False
         LAST_KIND, STATUS, EXIT_CODE, COMMAND = 'managed', '正在核对启动条件', None, []
         JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER = None, [], ''
+        PROGRESS_UPDATED_MONO = PROGRESS_FROZEN_AGE = None
 
     try:
         route = json.loads(Path(plan['path']).read_text(encoding='utf-8-sig'))
@@ -1260,7 +1275,7 @@ def _launch_process(settings, plan, dry):
         JOB_POINT_TIMES = list(prepared['point_times'])
         JOB_PROGRESS = {'uploaded_points': 0, 'point_count': prepared['point_count'], 'percent': 0,
                         'distance_km': 0, 'total_distance_km': prepared['distance_km'],
-                        'route_time_s': 0, 'duration_s': prepared['duration']}
+                        'route_time_s': 0, 'duration_s': prepared['duration'], 'plan_id': plan['id']}
         snapshot.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
         command = [settings['interpreter'], '-u', str(PROJECT / 'engine.py'), '--settings', str(snapshot), *cli(settings, dry)]
         MANAGED_PROCESS_COMMAND = command
@@ -1302,6 +1317,7 @@ def _launch_process(settings, plan, dry):
 
 def read_process(process, dry):
     global PROC, STATUS, EXIT_CODE, WAITING, LOG, JOB_ACTIVE, JOB_DRY, JOB_STARTED_MONO
+    global PROGRESS_FROZEN_AGE
     import codecs
     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
     tail = ''
@@ -1332,6 +1348,8 @@ def read_process(process, dry):
         failed_business = True
     finally:
         with LOCK:
+            if (STOP_REQUESTED or code or failed_business) and PROGRESS_UPDATED_MONO is not None:
+                PROGRESS_FROZEN_AGE = max(0, time.monotonic() - PROGRESS_UPDATED_MONO)
             EXIT_CODE = code
             WAITING = False
             JOB_ACTIVE = JOB_DRY = False

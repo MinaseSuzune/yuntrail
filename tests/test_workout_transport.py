@@ -139,7 +139,8 @@ class WorkoutTransportTest(unittest.TestCase):
 
                     state = self.wait_for(finished)
                     reloaded = api('/api/bootstrap')
-                    self.assertEqual(reloaded['progress'], state['progress'])
+                    for key in ('uploaded_points', 'percent', 'distance_km', 'route_time_s'):
+                        self.assertEqual(reloaded['progress'][key], state['progress'][key])
                     self.assertTrue(api('/api/shutdown', {})['ok'])
                     self.assertEqual(process.wait(5), 0)
                     return state

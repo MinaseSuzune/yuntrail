@@ -232,11 +232,13 @@ html[data-theme="jirai"] {
 }
 .slim-progress-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
   background: linear-gradient(90deg, var(--jade), var(--accent));
   box-shadow: 0 0 12px var(--accent-glow);
   border-radius: 999px;
-  transition: width 0.25s linear;
+  will-change: transform;
 }
 .slim-progress-detail {
   max-height: 0;
