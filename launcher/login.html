@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 YunTrail</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.55 "Microsoft YaHei UI", sans-serif; color: #28231e; background: #f3eee5; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+    main { width: min(100%, 420px); padding: 32px; background: #fffcf6; border: 1px solid #ded4c6; border-radius: 18px; box-shadow: 0 14px 44px #55422814; }
+    h1 { margin: 0; font-size: 1.6rem; }
+    p { margin: 10px 0 22px; color: #5e5448; }
+    label { display: block; margin-bottom: 8px; font-weight: 600; }
+    input, button { display: block; width: 100%; font: inherit; border-radius: 9px; padding: 10px 12px; }
+    input { border: 1px solid #a89c8b; background: #fff; color: inherit; }
+    button { margin-top: 16px; border: 0; background: #973b30; color: #fff; cursor: pointer; font-weight: 700; }
+    :focus-visible { outline: 2px solid #923b30; outline-offset: 3px; }
+    .feedback:empty { display: none; }
+    .feedback { margin: 12px 0 0; color: #8b3027; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>登录 YunTrail</h1>
+    <p>请输入本地工作台密码，与云运动账号无关。</p>
+    <form method="post" action="/login">
+      <label for="password">工作台密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required autofocus>
+      <div class="feedback" role="status">__LOGIN_MESSAGE__</div>
+      <button type="submit">登录</button>
+    </form>
+  </main>
+</body>
+</html>

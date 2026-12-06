@@ -4,6 +4,8 @@ from collections import Counter, deque
 import configparser
 from datetime import datetime
 import hashlib
+from html import escape
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -14,6 +16,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, unquote, urlparse
@@ -22,8 +25,10 @@ import math
 from terminal import PowerShellSession
 from environment_service import EnvironmentService, default_interpreter
 import re
-from account_service import AccountRequestError, HistoryService, password_login, route_template, client_for, response, configure_interpreter, fetch_home_run_rows
+from account_service import AccountRequestError, HistoryService, HistorySessionExpired, password_login, route_template, client_for, response, configure_interpreter, fetch_home_run_rows
 from route_collections import RouteCollections, RouteManifestError
+from panel_auth import LoginLimited, PanelAuth, SessionExpired
+from data_maintenance import DataMaintenance, MAX_BACKUP_UPLOAD_BYTES
 
 APP = Path(__file__).resolve().parent
 ROOT = APP.parent
@@ -31,31 +36,22 @@ PROJECT = ROOT / 'core'
 sys.path.insert(0, str(ROOT))
 from route_plan import RoutePlanner
 from core.checkpoint import fetch_task as fetch_checkpoint_task, validate_route as validate_checkpoint_route, normalize_task as normalize_checkpoint_task
-from core.route_validation import DRY_ROUTE_REJECTED, DRY_ROUTE_UNCHECKED, validate_route_data
+from core.route_validation import validate_route_data
+from run_state import ManagedRun, RunOutput
 from core.transport_policy import InsecureTransportError, require_school_transport
 DATA = ROOT / '.launcher'
 CONFIG = PROJECT / 'config.ini'
 KEY = secrets.token_urlsafe(32)
 LOCK = threading.RLock()
+PLAN_WRITES = threading.Lock()
 PROC = None
+RUN = ManagedRun()
 EVENTS = deque(maxlen=5000)
 SEQ = 0
-STATUS = '就绪'
-EXIT_CODE = None
 WAITING = False
 COMMAND = []
 MANAGED_PROCESS_COMMAND = []
-STOP_REQUESTED = False
-JOB_ACTIVE = False
-PREFLIGHT_ACTIVE = False
 SHUTTING_DOWN = False
-JOB_DRY = False
-JOB_STARTED_MONO = None
-JOB_PROGRESS = None
-JOB_POINT_TIMES = []
-PROGRESS_BUFFER = ''
-PROGRESS_UPDATED_MONO = None
-PROGRESS_FROZEN_AGE = None
 SIGNAL_BUFFER = ''
 LOG = None
 SERVER = None
@@ -74,6 +70,11 @@ TASK_CACHE = {}
 TASK_SUMMARY_VERSION = 2
 THEMES = ('paper', 'jirai', 'monokai', 'dracula', 'nord', 'solarized', 'github', 'latte')
 ENVIRONMENT = EnvironmentService(ROOT)
+CONFIG_EDIT_FIELDS = {
+    'Yun': ('school_name', 'school_id', 'school_host', 'yun_host', 'app_edition'),
+    'User': ('token', 'device_id', 'device_name', 'sys_edition', 'sys_version'),
+    'Run': ('table_position_jitter_m', 'table_duration_jitter_ratio', 'table_cadence_jitter_spm'),
+}
 
 
 def task_library(task_id=None, config_text=None):
@@ -122,37 +123,12 @@ def save_ui(body):
         return state
 
 
-def update_progress(text):
-    global PROGRESS_BUFFER, PROGRESS_UPDATED_MONO, PROGRESS_FROZEN_AGE
-    PROGRESS_BUFFER += text
-    lines = PROGRESS_BUFFER.split('\n')
-    PROGRESS_BUFFER = lines.pop()[-4096:]
-    for line in lines:
-        match = re.fullmatch(r'\[进度\] (\d+)/(\d+) 点 \((\d+(?:\.\d+)?)%\) · (\d+(?:\.\d+)?) km · 等待 (\d+(?:\.\d+)?) 秒', line.strip())
-        if not match:
-            continue
-        uploaded, total = int(match[1]), int(match[2])
-        percent, mileage = float(match[3]), float(match[4])
-        if (total != JOB_PROGRESS['point_count'] or not JOB_PROGRESS['uploaded_points'] < uploaded <= total or
-                not 0 <= percent <= 100 or not math.isfinite(mileage)):
-            continue
-        previous = {key: JOB_PROGRESS[key] for key in ('uploaded_points', 'distance_km', 'route_time_s')}
-        JOB_PROGRESS['animation'] = {'from': previous, 'duration_s': max(.25, float(match[5]))}
-        PROGRESS_UPDATED_MONO = time.monotonic()
-        PROGRESS_FROZEN_AGE = None
-        route_time = JOB_POINT_TIMES[uploaded - 1] - JOB_POINT_TIMES[0] if uploaded else 0
-        JOB_PROGRESS.update(uploaded_points=uploaded, percent=percent, distance_km=mileage,
-                            route_time_s=max(0, min(JOB_PROGRESS['duration_s'], route_time)))
-
-
 def emit(text):
     global SEQ, WAITING, SIGNAL_BUFFER, LOG
     with LOCK:
-        if JOB_ACTIVE and JOB_PROGRESS is not None:
-            update_progress(text)
         SEQ += 1
         EVENTS.append({'id': SEQ, 'text': text})
-        if JOB_ACTIVE:
+        if RUN.active:
             SIGNAL_BUFFER += text
             markers = [('[启动器等待输入]', True), ('[启动器输入已收到]', False)]
             matched = sorted([(SIGNAL_BUFFER.rfind(marker), flag, len(marker))
@@ -175,30 +151,27 @@ def emit(text):
 
 
 def running():
-    return PREFLIGHT_ACTIVE or JOB_ACTIVE or (TERMINAL is not None and TERMINAL.busy)
+    return RUN.preflight or RUN.active or (TERMINAL is not None and TERMINAL.busy)
 
 
 def runtime():
-    managed = PREFLIGHT_ACTIVE or JOB_ACTIVE
+    managed = RUN.preflight or RUN.active
     kind = 'managed' if managed else 'shell' if TERMINAL is not None and TERMINAL.busy else 'idle'
     shell_last = LAST_KIND == 'shell' and TERMINAL is not None and not managed
-    elapsed_s = round(max(0.0, time.monotonic() - JOB_STARTED_MONO), 2) if JOB_STARTED_MONO is not None else 0.0
-    progress = dict(JOB_PROGRESS) if JOB_PROGRESS is not None and not shell_last else None
-    if progress is not None and 'animation' in progress:
-        animation = progress['animation']
-        age = PROGRESS_FROZEN_AGE if PROGRESS_FROZEN_AGE is not None else time.monotonic() - PROGRESS_UPDATED_MONO
-        progress['animation'] = {**animation, 'from': dict(animation['from']),
-                                 'elapsed_s': min(animation['duration_s'], max(0, age)),
-                                 'frozen': PROGRESS_FROZEN_AGE is not None}
-    return {'running': running(), 'status': TERMINAL.status if shell_last else STATUS,
-            'exit_code': TERMINAL.exit_code if shell_last else EXIT_CODE,
-            'waiting': WAITING if JOB_ACTIVE else False, 'kind': kind,
-            'dry_run': JOB_DRY if managed else False, 'elapsed_s': elapsed_s,
+    progress = dict(RUN.progress) if RUN.progress is not None and not shell_last else None
+    return {'running': running(), 'status': TERMINAL.status if shell_last else RUN.status,
+            'exit_code': TERMINAL.exit_code if shell_last else RUN.exit_code,
+            'waiting': WAITING if RUN.active else False, 'kind': kind,
+            'run_mode': None if shell_last else RUN.mode,
+            'phase': 'idle' if shell_last else RUN.phase,
+            'outcome': None if shell_last else RUN.outcome,
+            'dry_run': not shell_last and RUN.mode == 'offline',
+            'elapsed_s': 0 if shell_last else RUN.elapsed_s,
             'progress': progress,
             'install': ENVIRONMENT.install_status(include_logs=False),
             'cwd': TERMINAL.cwd if shell_last else str(ROOT),
             'command': TERMINAL.command if shell_last else COMMAND,
-            'runtime_command': MANAGED_PROCESS_COMMAND if JOB_ACTIVE else [],
+            'runtime_command': MANAGED_PROCESS_COMMAND if RUN.active else [],
             'event_cursor': SEQ, 'job_start_cursor': JOB_START_CURSOR}
 
 
@@ -315,14 +288,14 @@ def restore_settings(saved, text):
         return settings
     scope = COLLECTIONS.account_scope(text)
     try:
-        COLLECTIONS.path_for(scope, task_id, route_id)
+        COLLECTIONS.get_route(scope, task_id, route_id)
     except RouteManifestError:
         return settings
     except ValueError:
         preferred = COLLECTIONS.get_preferences(scope, task_id)['selected_route_id']
         if preferred:
             try:
-                COLLECTIONS.path_for(scope, task_id, preferred)
+                COLLECTIONS.get_route(scope, task_id, preferred)
             except ValueError:
                 preferred = ''
         settings['selected_route_id'] = preferred
@@ -341,6 +314,28 @@ def atomic_write(path, text):
             pass
         raise
 
+def merge_config_updates(text, updates):
+    if not isinstance(updates, dict) or set(updates) - CONFIG_EDIT_FIELDS.keys():
+        raise ValueError('配置更新分组不正确。')
+    if not updates:
+        return text
+    conf = configparser.ConfigParser(interpolation=None)
+    conf.read_string(text)
+    for section, fields in updates.items():
+        if not isinstance(fields, dict) or set(fields) - set(CONFIG_EDIT_FIELDS[section]):
+            raise ValueError('这一组配置包含不可编辑的字段。')
+        for key, value in fields.items():
+            if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                raise ValueError('配置字段必须为单行文字或数字。')
+            value = str(value)
+            if '\n' in value or '\r' in value:
+                raise ValueError('配置字段必须为单行文字或数字。')
+            conf[section][key] = value
+    output = io.StringIO()
+    conf.write(output)
+    return output.getvalue()
+
+
 def save(payload):
     global SETTINGS
     with LOCK:
@@ -351,19 +346,26 @@ def save(payload):
         old_config = CONFIG.read_text(encoding='utf-8-sig')
         if 'revision' in payload and payload['revision'] != config_revision(old_config):
             raise RuntimeError('配置已在另一页面更新，请刷新页面后再保存。')
-        config = payload.get('config_text', old_config)
+        if 'config_updates' in payload:
+            if 'config_text' in payload:
+                raise ValueError('不能同时提交整份配置和配置字段。')
+            config = merge_config_updates(old_config, payload['config_updates'])
+        else:
+            config = payload.get('config_text', old_config)
         parse_config(config)
         requested = payload.get('settings', SETTINGS)
         if not isinstance(requested, dict):
             raise ValueError('界面设置格式不正确。')
         requested = dict(requested)
-        if COLLECTIONS.account_scope(old_config) != COLLECTIONS.account_scope(config):
+        previous_scope = COLLECTIONS.scope_for(old_config)
+        collection_scope = COLLECTIONS.scope_for(config)
+        if (previous_scope != collection_scope or
+                parse_config(old_config)['User'].get('token', '').strip() != parse_config(config)['User'].get('token', '').strip()):
             requested['selected_task_id'] = ''
             requested['selected_route_id'] = ''
             requested['task_selection_initialized'] = False
         previous_task = str((SETTINGS or {}).get('selected_task_id') or '')
         new_task = str(requested.get('selected_task_id') or '').strip()
-        collection_scope = COLLECTIONS.account_scope(config)
         if new_task and new_task != previous_task:
             identity = checkpoint_account_scope(config)
             cached = TASK_CACHE.get(identity)
@@ -373,7 +375,7 @@ def save(payload):
             preferred_id = preference.get('selected_route_id', '')
             if preferred_id:
                 try:
-                    COLLECTIONS.path_for(collection_scope, new_task, preferred_id)
+                    COLLECTIONS.get_route(collection_scope, new_task, preferred_id)
                     requested['selected_route_id'] = preferred_id
                 except ValueError:
                     requested['selected_route_id'] = ''
@@ -382,7 +384,7 @@ def save(payload):
             requested['route_index'] = -1
         candidate = normalize(requested, config)
         if candidate['selected_task_id'] and candidate['selected_route_id']:
-            COLLECTIONS.path_for(collection_scope, candidate['selected_task_id'], candidate['selected_route_id'])
+            COLLECTIONS.get_route(collection_scope, candidate['selected_task_id'], candidate['selected_route_id'])
         conf = configparser.ConfigParser(interpolation=None)
         conf.read_string(config)
         conf.set('Run', 'task_id', candidate['selected_task_id'])
@@ -430,17 +432,15 @@ def config_revision(text):
     return hashlib.sha256((settings + '\n' + text).encode('utf-8')).hexdigest()
 
 
-def cli(settings, dry=False):
-    args = ['--config_path', str(CONFIG)]
+def cli(settings, dry=False, *, frozen_config=False, route_file=None):
+    args = ['--config-stdin'] if frozen_config else ['--config_path', str(CONFIG)]
     if settings.get('checkpoint_fingerprint') and not dry:
         args += ['--checkpoint-fingerprint', settings['checkpoint_fingerprint']]
-    if settings['mode'] == 'table' and not dry:
-        args += ['--task_path', settings['task_dir']]
+    if route_file is not None:
+        args += ['--route-file', route_file]
     if dry:
         fixture = APP / ('offline_face_home.json' if settings['use_face'] else 'offline_plain_home.json')
-        args += ['--dry-run', '--task_path', settings['task_dir'], '--dry-home', str(fixture)]
-        if settings['randomize']:
-            args += ['--drift']
+        args += ['--dry-run', '--dry-home', str(fixture)]
     if settings['use_face']:
         if settings['face_photo']:
             args += ['--face-photo', settings['face_photo']]
@@ -451,7 +451,7 @@ def cli(settings, dry=False):
     return args
 
 
-def command_preview(settings, dry=False, *, available=None):
+def command_preview(settings, dry=False, *, available=None, plan=None):
     checkpoint_fingerprint = settings.get('checkpoint_fingerprint')
     settings = normalize(settings)
     if isinstance(checkpoint_fingerprint, str) and re.fullmatch(r'[0-9a-f]{64}', checkpoint_fingerprint):
@@ -467,9 +467,9 @@ def command_preview(settings, dry=False, *, available=None):
         except (ValueError, OSError):
             route_name = '选择的路线当前不可用'
     summary = '本地路线；' + route_name + '；轨迹与节奏微调' + ('开启' if settings['randomize'] else '关闭')
-    return {'command': [settings['interpreter'], 'core/engine.py', *cli(settings, dry)],
-            'cwd': str(ROOT), 'interaction_summary': summary,
-            'runtime_note': '网页按钮将直接使用当前预览路线快照；也可在终端按参数运行 core/engine.py。'}
+    command = [settings['interpreter'], 'core/engine.py', *cli(settings, dry, route_file=plan['path'])] if plan else []
+    return {'command': command, 'cwd': str(ROOT), 'interaction_summary': summary,
+            'runtime_note': '命令使用已核对的路线快照。' if plan else '先刷新路线以生成可运行的预览。'}
 
 
 def checkpoint_scope(settings, text):
@@ -611,13 +611,13 @@ def decorate_plan(plan, settings, text, bundle=None):
     return plan
 
 
-def read_checkpoints(settings, text, *, for_run=False):
+def read_checkpoints(settings, text):
     global ACCOUNT_BUSY
     if not REMOTE_GATE.acquire(blocking=False):
         raise RuntimeError('正在读取账号资料，请等这次查询结束。')
     try:
         with LOCK:
-            if (SHUTTING_DOWN or JOB_ACTIVE or (PREFLIGHT_ACTIVE and (not for_run or STOP_REQUESTED)) or
+            if (SHUTTING_DOWN or RUN.active or RUN.preflight or
                     (TERMINAL is not None and TERMINAL.busy) or ENV_INSTALL_ACTIVE or PHOTO_LOCK.locked()):
                 raise RuntimeError('请等当前任务结束后再更新打卡点。')
             ACCOUNT_BUSY = True
@@ -644,7 +644,7 @@ def read_checkpoints(settings, text, *, for_run=False):
             current_text = CONFIG.read_text(encoding='utf-8-sig')
             if checkpoint_scope(SETTINGS, current_text) != checkpoint_scope(settings, text):
                 raise ValueError('查询期间账号或跑步任务已变更，请重新更新打卡点。')
-            if not for_run and not bundle.get('fetch_error'):
+            if not bundle.get('fetch_error'):
                 save_task_catalog(identity, task_summaries)
                 TASK_CACHE[identity] = {'ids': set(bundles), 'tasks': task_summaries}
                 atomic_write(DATA / 'checkpoint_state.json', json.dumps(
@@ -657,49 +657,66 @@ def read_checkpoints(settings, text, *, for_run=False):
         REMOTE_GATE.release()
 
 
+def route_resolver(settings, text):
+    scope = COLLECTIONS.account_scope(text)
+    task_id = settings['selected_task_id']
+    return lambda route_id: COLLECTIONS.get_route(scope, task_id, route_id)
+
+
+def require_plan(plan_id, settings, text):
+    try:
+        return RoutePlanner(DATA).validate(plan_id, settings, text, source_resolver=route_resolver(settings, text))
+    except (OSError, ValueError) as exc:
+        raise ValueError('路线预览不可用，请点击「刷新路线」后再试。') from exc
+
+
 def refresh_checkpoints(payload):
     with LOCK:
         settings = dict(SETTINGS)
         text = CONFIG.read_text(encoding='utf-8-sig')
         plan_id = payload.get('route_plan_id')
-        plan = RoutePlanner(DATA).validate(plan_id, settings, text) if plan_id else None
+        if plan_id:
+            require_plan(plan_id, settings, text)
     bundle = read_checkpoints(settings, text)
     with LOCK:
-        # A refresh never regenerates or silently replaces the edited route.
-        if plan:
-            current = RoutePlanner(DATA).current(settings, text)
-            if not current or current['id'] != plan['id']:
-                raise RuntimeError('路线刚刚发生变化，请重新更新打卡点。')
-            plan = decorate_plan(plan, settings, text, bundle)
-        return {'checkpoints': bundle, 'plan': plan}
+        # Updating rules must not replace the snapshot the user was reviewing.
+        if SETTINGS != settings or CONFIG.read_text(encoding='utf-8-sig') != text:
+            raise RuntimeError('查询期间配置发生变化，请重新更新打卡点。')
+        plan = require_plan(plan_id, settings, text) if plan_id else None
+        return {'checkpoints': bundle, 'plan': decorate_plan(plan, settings, text, bundle)}
 
 
 def prepare_route(payload):
     with LOCK:
-        if ENV_INSTALL_ACTIVE or running() or ACCOUNT_BUSY:
+        if SHUTTING_DOWN or ENV_INSTALL_ACTIVE or running() or ACCOUNT_BUSY:
             raise RuntimeError('请等当前任务结束后再刷新路线。')
-        text = payload.get('config_text', CONFIG.read_text(encoding='utf-8-sig'))
+        text = CONFIG.read_text(encoding='utf-8-sig')
         settings = normalize(payload.get('settings', SETTINGS), text)
-        parse_config(text)
-        if not route_collection(settings['selected_task_id'], text)['routes']:
-            raise ValueError('当前任务还没有路线，请先导入个人路线。')
-        if settings != SETTINGS or text != CONFIG.read_text(encoding='utf-8-sig'):
+        if settings != SETTINGS or payload.get('config_text', text) != text:
             raise ValueError('请先保存路线参数，再生成当前快照。')
-        plan = RoutePlanner(DATA).generate(settings, text)
-        return {'plan': decorate_plan(plan, settings, text),
-                'routes': public_routes(route_collection(settings['selected_task_id'], text)['routes'])}
+        if not settings['selected_task_id']:
+            raise ValueError('请选择任务并导入至少一条个人路线。')
+    with PLAN_WRITES:
+        source = COLLECTIONS.select_route(COLLECTIONS.account_scope(text), settings['selected_task_id'],
+                                          settings['selected_route_id'] or None)
+        plan = RoutePlanner(DATA).generate(settings, text, route_source=source)
+    with LOCK:
+        if settings != SETTINGS or text != CONFIG.read_text(encoding='utf-8-sig'):
+            raise RuntimeError('生成期间配置发生变化，请重新刷新路线。')
+        return {'plan': decorate_plan(plan, settings, text)}
 
 
 def edit_route(payload, restore=False):
     with LOCK:
-        if running() or ENV_INSTALL_ACTIVE or ACCOUNT_BUSY:
+        if SHUTTING_DOWN or running() or ENV_INSTALL_ACTIVE or ACCOUNT_BUSY:
             raise RuntimeError('请等当前任务结束后再编辑路线。')
         text = CONFIG.read_text(encoding='utf-8-sig')
         planner = RoutePlanner(DATA)
+        resolver = route_resolver(SETTINGS, text)
         if restore:
-            plan = planner.restore(payload.get('base_id'), SETTINGS, text)
+            plan = planner.restore(payload.get('base_id'), SETTINGS, text, source_resolver=resolver)
         else:
-            plan = planner.edit(payload.get('base_id'), payload.get('points'), SETTINGS, text)
+            plan = planner.edit(payload.get('base_id'), payload.get('points'), SETTINGS, text, source_resolver=resolver)
         return {'plan': decorate_plan(plan, SETTINGS, text)}
 
 
@@ -777,59 +794,74 @@ def validate_route_content(raw, name):
     return obj
 
 
+def import_entry(name, raw, provenance):
+    if (Path(name).name != name or not name.lower().endswith('.json') or
+            re.search(r'[<>:"/\\|?*]', name)):
+        raise ValueError('文件名须为有效的 JSON 文件名。')
+    reserved = {'CON', 'PRN', 'AUX', 'NUL', *('COM' + str(i) for i in range(1, 10)),
+                *('LPT' + str(i) for i in range(1, 10))}
+    if Path(name).stem.upper() in reserved:
+        raise ValueError('Windows 不支持此文件名。')
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError('文件超过 8 MiB。')
+    try:
+        source = json.loads(raw.decode('utf-8-sig'))
+    except ValueError:
+        raise ValueError('不是有效的 UTF-8 JSON。') from None
+    if not isinstance(source, dict):
+        raise ValueError('路线 JSON 必须是对象。')
+    normalized = json.dumps(route_template(source), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    validate_route_content(normalized.encode('utf-8'), name)
+    return {'name': name, 'content': normalized,
+            'provenance': provenance if isinstance(provenance, dict) else {'source': 'file'}}
+
+
 def import_routes(payload):
-    """Validate incoming route data and add it to the selected task collection."""
+    """Validate each file first, then add the valid batch to the same task."""
     with LOCK:
-        if ENV_INSTALL_ACTIVE:
-            raise RuntimeError('依赖安装结束后才能导入路线。')
-        if running():
-            raise RuntimeError('请在当前任务结束后再导入路线')
+        if ENV_INSTALL_ACTIVE or running() or SHUTTING_DOWN:
+            raise RuntimeError('请在当前任务结束后再导入路线。')
         selected_task = str(SETTINGS.get('selected_task_id') or '')
         target_task = payload.get('target_task_id', payload.get('task_id', selected_task))
         if not selected_task or target_task is None or str(target_task).strip() != selected_task:
             raise ValueError('请以当前选定的跑步任务作为路线导入目标。')
-        incoming = []
-        for entry in payload.get('files', []):
-            if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not isinstance(entry.get('content'), str):
-                raise ValueError('路线文件数据格式无效。')
-            incoming.append((entry['name'], entry['content'].encode('utf-8'), entry.get('provenance')))
-        for entry in payload.get('paths', []):
-            path = resolve(entry)
-            if not path.is_file() or path.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
-                raise ValueError('请选择有效的路线 JSON 文件（每个文件不超过 8 MB）。')
-            incoming.append((path.name, path.read_bytes(), None))
-        if not incoming or len(incoming) > 30:
-            raise ValueError('每次请选择 1–30 个路线 JSON 文件')
-        reserved = {'CON', 'PRN', 'AUX', 'NUL', *('COM' + str(i) for i in range(1, 10)),
-                    *('LPT' + str(i) for i in range(1, 10))}
-        prepared = []
-        for name, raw, provenance in incoming:
-            if (Path(name).name != name or not name.lower().endswith('.json') or
-                    re.search(r'[<>:"/\\|?*]', name)):
-                raise ValueError('无效的路线文件名：' + name)
-            if Path(name).stem.upper() in reserved:
-                raise ValueError('Windows 不支持此文件名：' + name)
-            if len(raw) > 8 * 1024 * 1024:
-                raise ValueError(name + ' 超过 8 MB')
-            obj = route_template(json.loads(raw.decode('utf-8-sig')))
-            normalized = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-            validate_route_content(normalized.encode('utf-8'), name)
-            if not isinstance(provenance, dict):
-                provenance = {'source': 'file'}
-            prepared.append({'name': name, 'content': normalized, 'provenance': provenance})
         text = CONFIG.read_text(encoding='utf-8-sig')
+    files, paths = payload.get('files', []), payload.get('paths', [])
+    if not isinstance(files, list) or not isinstance(paths, list) or not 1 <= len(files) + len(paths) <= 30:
+        raise ValueError('每次请选择 1–30 个路线 JSON 文件。')
+    prepared, rejected = [], []
+    for index, entry in enumerate(files):
+        name = entry.get('name') if isinstance(entry, dict) else None
+        try:
+            if not isinstance(name, str) or not isinstance(entry.get('content'), str):
+                raise ValueError('路线文件数据格式不正确。')
+            prepared.append(import_entry(name, entry['content'].encode('utf-8'), entry.get('provenance')))
+        except (TypeError, ValueError) as exc:
+            rejected.append({'name': name if isinstance(name, str) else f'文件 {index + 1}', 'error': str(exc)})
+    for index, entry in enumerate(paths):
+        name = f'路径 {index + 1}'
+        try:
+            path = resolve(entry)
+            name = path.name
+            if not path.is_file() or path.is_symlink():
+                raise ValueError('文件不存在或不可读取。')
+            if path.stat().st_size > 8 * 1024 * 1024:
+                raise ValueError('文件超过 8 MiB。')
+            prepared.append(import_entry(name, path.read_bytes(), None))
+        except (OSError, TypeError, ValueError) as exc:
+            rejected.append({'name': name, 'error': '无法读取所选文件。' if isinstance(exc, OSError) else str(exc)})
+    with LOCK:
+        if (ENV_INSTALL_ACTIVE or running() or SHUTTING_DOWN or SETTINGS['selected_task_id'] != selected_task or
+                CONFIG.read_text(encoding='utf-8-sig') != text):
+            raise RuntimeError('导入期间任务、配置或运行状态有变化，请重新导入。')
         scope = COLLECTIONS.account_scope(text)
-        result = COLLECTIONS.import_routes(scope, selected_task, prepared)
+        result = COLLECTIONS.import_routes(scope, selected_task, prepared) if prepared else {'imported': [], 'duplicates': []}
         imported = result['imported']
         if payload.get('activate', True) and imported:
-            settings = dict(SETTINGS)
-            settings['selected_route_id'] = imported[0]['route_id']
-            settings['route_index'] = -1
+            settings = dict(SETTINGS, selected_route_id=imported[0]['route_id'], route_index=-1)
             save({'settings': settings})
-        # A pure rename does not change route content or the current plan; import
-        # does because it changes the collection's candidate set.
-        return {**bootstrap(), 'task_id': selected_task,
-                'imported': imported, 'duplicates': result['duplicates']}
+        return {**bootstrap(), 'task_id': selected_task, 'imported': imported,
+                'duplicates': result['duplicates'], 'rejected': rejected}
 
 
 def account_operation(action, body):
@@ -849,19 +881,19 @@ def account_operation(action, body):
                 settings['selected_route_id'] = ''
             save({'settings': settings})
             return bootstrap()
-    if action in ('terms', 'records', 'summary', 'detail'):
-        acquired = REMOTE_GATE.acquire(timeout=30)
-    else:
-        acquired = REMOTE_GATE.acquire(blocking=False)
-    if not acquired:
+    history_read = action in ('terms', 'records', 'summary', 'detail')
+    if not history_read and not REMOTE_GATE.acquire(blocking=False):
         raise RuntimeError('正在处理另一个账号请求，请稍等。')
     try:
         with LOCK:
+            if SHUTTING_DOWN:
+                raise RuntimeError('正在退出工作台。')
             if ENV_INSTALL_ACTIVE:
                 raise RuntimeError('依赖安装结束后才能查询或登录账号。')
             if running():
                 raise RuntimeError('先等当前任务结束，再查询或登录。')
-            ACCOUNT_BUSY = True
+            if not history_read:
+                ACCOUNT_BUSY = True
             text = CONFIG.read_text(encoding='utf-8-sig')
         if action == 'login':
             if body.get('acknowledged') is not True:
@@ -915,12 +947,15 @@ def account_operation(action, body):
                 result = bootstrap()
                 result['selection_status'] = selection_status
                 return result
-        if action == 'terms':
-            return HISTORY.terms(text)
-        if action == 'records':
-            return HISTORY.records(text, session, body.get('term_key'))
-        if action == 'summary':
-            return {'record': {'key': record, **HISTORY.record_summary(text, session, record)}}
+        if action in ('terms', 'records', 'summary'):
+            if action == 'terms':
+                result = HISTORY.terms(text)
+            elif action == 'records':
+                result = HISTORY.records(text, session, body.get('term_key'))
+            else:
+                result = {'record': {'key': record, **HISTORY.record_summary(text, session, record)}}
+            require_current_history_account(text)
+            return result
         if action in ('detail', 'import'):
             obj = HISTORY.detail(text, session, record)
             source_task_id = HISTORY.source_task_id(text, session, record)
@@ -928,6 +963,7 @@ def account_operation(action, body):
             validate_route_content(raw, '历史路线')
             record_summary = HISTORY.record_summary(text, session, record)
             if action == 'detail':
+                require_current_history_account(text)
                 return {'route': RoutePlannerSummary(obj), 'source_task_id': source_task_id,
                         'record': record_summary}
             with LOCK:
@@ -948,9 +984,16 @@ def account_operation(action, body):
                                       'activate': body.get('activate', True)})
         raise ValueError('未知的账号操作。')
     finally:
-        with LOCK:
-            ACCOUNT_BUSY = False
-        REMOTE_GATE.release()
+        if not history_read:
+            with LOCK:
+                ACCOUNT_BUSY = False
+            REMOTE_GATE.release()
+
+
+def require_current_history_account(text):
+    with LOCK:
+        if HISTORY.fingerprint(CONFIG.read_text(encoding='utf-8-sig')) != HISTORY.fingerprint(text):
+            raise ValueError('账号资料已改变，请重新查询历史记录。')
 
 
 def route_operation(action, body):
@@ -969,12 +1012,7 @@ def route_operation(action, body):
             return bootstrap()
         if action == 'delete':
             route_ids = body.get('route_ids')
-            text = CONFIG.read_text(encoding='utf-8-sig')
-            planner = RoutePlanner(DATA)
-            previous_plan = planner.current(SETTINGS, text)
             result = COLLECTIONS.delete(scope, current_task, route_ids)
-            if previous_plan and previous_plan.get('source_route_id') in route_ids:
-                planner.pointer.unlink(missing_ok=True)
             settings = dict(SETTINGS)
             if settings.get('selected_route_id') in (route_ids or []):
                 settings['selected_route_id'] = ''
@@ -1062,6 +1100,29 @@ def environment_install(payload):
         raise
 
 
+def data_busy():
+    return SHUTTING_DOWN or running() or ENV_INSTALL_ACTIVE or ACCOUNT_BUSY or PHOTO_LOCK.locked()
+
+
+def data_maintenance():
+    return DataMaintenance(DATA, CONFIG, is_running=data_busy, validate_config=parse_config, validate_settings=normalize)
+
+
+def restore_local_data(archive, options):
+    global SETTINGS
+    with PLAN_WRITES, LOCK:
+        result = data_maintenance().restore_backup(archive, **options)
+        loaded = json.loads((DATA / 'settings.json').read_text(encoding='utf-8-sig'))
+        loaded['interpreter'] = SETTINGS['interpreter']
+        text = CONFIG.read_text(encoding='utf-8-sig')
+        COLLECTIONS.scope_for(text)
+        SETTINGS = restore_settings(loaded, text)
+        atomic_write(DATA / 'settings.json', json.dumps(SETTINGS, ensure_ascii=False, indent=2))
+        TASK_CACHE.clear()
+        result['server_reload_required'] = False
+        return {**result, 'bootstrap': bootstrap()}
+
+
 def terminal_command(text):
     global TERMINAL, JOB_START_CURSOR, LAST_KIND
     with LOCK:
@@ -1069,7 +1130,7 @@ def terminal_command(text):
             raise RuntimeError('正在退出工作台。')
         if ENV_INSTALL_ACTIVE:
             raise RuntimeError('依赖安装期间不能执行终端命令。')
-        if JOB_ACTIVE or PREFLIGHT_ACTIVE:
+        if RUN.active or RUN.preflight:
             raise RuntimeError('项目任务正在运行；输入会发送给该任务，请先停止才能执行另一条指令')
         if TERMINAL is None:
             TERMINAL = PowerShellSession(ROOT, emit, LOCK)
@@ -1079,20 +1140,30 @@ def terminal_command(text):
         return runtime()
 
 
-def process_input(text):
+def process_input(text, *, terminal_enabled=False):
     global WAITING
     if not isinstance(text, str) or '\n' in text or '\r' in text:
         raise ValueError('每次只发送一行输入')
     with LOCK:
-        if JOB_ACTIVE and PROC is not None and PROC.poll() is None:
+        if RUN.active and PROC is not None and PROC.poll() is None:
             PROC.stdin.write((text + '\n').encode('utf-8'))
             PROC.stdin.flush()
             WAITING = False
         elif TERMINAL is not None and TERMINAL.busy:
+            if not terminal_enabled:
+                raise ValueError('请先在「运行环境」启用调试终端。')
             TERMINAL.write_input(text)
         else:
             raise RuntimeError('当前没有正在执行的进程；请在终端输入 PowerShell 指令')
     return {'ok': True}
+
+
+def account_config():
+    text = CONFIG.read_text(encoding='utf-8-sig')
+    sections = parse_config(text)
+    return {'revision': config_revision(text), 'account_revision': checkpoint_account_scope(text),
+            'config_sections': {section: {key: sections[section].get(key, '') for key in CONFIG_EDIT_FIELDS[section]}
+                                for section in ('User', 'Yun')}}
 
 
 def bootstrap():
@@ -1120,7 +1191,8 @@ def bootstrap():
     else:
         selection_status = 'required' if cached_tasks else 'unknown'
     photo_tool_available = (APP / 'photo_tool.py').is_file() and (APP / 'models/face_detection_yunet_2023mar.onnx').is_file()
-    preview = command_preview(SETTINGS, available=available)
+    plan = RoutePlanner(DATA).current(SETTINGS, text, source_resolver=route_resolver(SETTINGS, text)) if available else None
+    preview = command_preview(SETTINGS, available=available, plan=plan)
     return {'root': str(ROOT), 'project': str(PROJECT), 'settings': SETTINGS, 'revision': config_revision(text),
             'ui_state': ui_state(), 'personal_routes': available,
             'personal_route_error': route_error, 'personal_dir': SETTINGS['task_dir'],
@@ -1132,13 +1204,17 @@ def bootstrap():
                           'route': bool(available), 'personal_routes': len(available), 'photo': photo_ok,
                           'task': bool(task_id and any(task['id'] == task_id for task in cached_tasks))},
             'account_busy': ACCOUNT_BUSY,
-            'config_text': text, 'config_sections': parsed_config,
+            'account_revision': checkpoint_account_scope(text),
+            'config_sections': {
+                'Yun': {'school_name': parsed_config['Yun'].get('school_name', '')},
+                'Run': {key: parsed_config['Run'].get(key, '0') for key in CONFIG_EDIT_FIELDS['Run']},
+            },
             'routes': available, 'route_error': route_error,
             'python_candidates': list(dict.fromkeys(filter(None, [default_interpreter(), shutil.which('python'),
                 str(PROJECT / '.venv/Scripts/python.exe'), str(ENVIRONMENT.runtime_venv / 'Scripts/python.exe')]))),
             **runtime(),
             'command': preview['command'], 'command_preview': preview,
-            'route_plan': decorate_plan(RoutePlanner(DATA).current(SETTINGS, text), SETTINGS, text) if available else None,
+            'route_plan': decorate_plan(plan, SETTINGS, text),
             'checkpoints': cached_checkpoints(SETTINGS, text),
             'photo_tool': {'available': photo_tool_available,
                            'model_name': 'YuNet', 'model_bytes': 232589}}
@@ -1155,12 +1231,6 @@ def validate_run(settings, dry, text):
         raise ValueError('账号资料还没有填齐，请先到「账号与学校」保存五项信息。')
     if not dry and not settings.get('selected_task_id'):
         raise ValueError('请先点击「读取任务」，再选一项跑步任务。')
-    if settings['mode'] == 'table' or dry:
-        available = route_collection(settings['selected_task_id'], text)['routes']
-        if not available:
-            raise ValueError('当前任务还没有路线，请先到「路线管理」导入一条路线。')
-        if settings.get('selected_route_id') and not any(item.get('route_id') == settings['selected_route_id'] for item in available):
-            raise ValueError('所选路线已不存在，请重新选择并点击「刷新路线」。')
     if not dry and settings['mode'] == 'map' and not sections['User'].get('map_key', '').strip():
         raise ValueError('地图模式需要填写 map_key 后再运行')
     if settings['use_face']:
@@ -1178,9 +1248,7 @@ def validate_run(settings, dry, text):
 
 
 def start_run(payload):
-    global PREFLIGHT_ACTIVE, STATUS, EXIT_CODE, JOB_DRY, STOP_REQUESTED, LAST_KIND, COMMAND
-    global JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER
-    global PROGRESS_UPDATED_MONO, PROGRESS_FROZEN_AGE
+    global LAST_KIND, COMMAND, JOB_START_CURSOR
     dry = payload.get('dry_run', False)
     if not isinstance(dry, bool):
         raise ValueError('dry_run 必须是布尔值。')
@@ -1193,10 +1261,7 @@ def start_run(payload):
         candidate = normalize(payload.get('settings', SETTINGS), candidate_text)
         if candidate['mode'] != 'table':
             raise ValueError('请先在本地路线模式下生成并预览路线，再进行检查或运行。')
-        planner = RoutePlanner(DATA)
-        plan = planner.current(candidate, candidate_text)
-        if not plan or plan['id'] != payload.get('route_plan_id'):
-            raise ValueError('当前路线预览已过期，请点击「刷新路线」后再试。')
+        plan = require_plan(payload.get('route_plan_id'), candidate, candidate_text)
         if 'config_text' in payload or 'settings' in payload:
             save(payload)
         settings = dict(SETTINGS)
@@ -1205,10 +1270,8 @@ def start_run(payload):
         fingerprint = (checkpoint_task or {}).get('fingerprint')
         if not dry and (not fingerprint or payload.get('checkpoint_fingerprint') != fingerprint):
             raise ValueError('请更新打卡点并核对预览后再开始。')
-        PREFLIGHT_ACTIVE, JOB_DRY, STOP_REQUESTED = True, dry, False
-        LAST_KIND, STATUS, EXIT_CODE, COMMAND = 'managed', '正在核对启动条件', None, []
-        JOB_PROGRESS, JOB_POINT_TIMES, PROGRESS_BUFFER = None, [], ''
-        PROGRESS_UPDATED_MONO = PROGRESS_FROZEN_AGE = None
+        RUN.begin(dry)
+        LAST_KIND, COMMAND, JOB_START_CURSOR = 'managed', [], SEQ
 
     try:
         route = json.loads(Path(plan['path']).read_text(encoding='utf-8-sig'))
@@ -1217,125 +1280,111 @@ def start_run(payload):
         validate_route_data(route, split_count=int(run_config['split_count']), strides=run_config['strides'])
         if not dry:
             require_school_transport(sections['Yun']['school_host'], allow_http=True)
-            latest = read_checkpoints(settings, text, for_run=True)
-            task = latest.get('task')
-            if not task:
-                raise ValueError(latest.get('fetch_error') or '无法核对当前打卡规则。')
-            if task.get('fingerprint') != fingerprint:
-                raise ValueError('打卡点或规则已更新，请更新打卡点并核对预览后再开始。')
-            validation = validate_checkpoint_route(task, route)
+            # The child re-checks these rules against fresh server data immediately before its first write.
+            validation = validate_checkpoint_route(checkpoint_task, route)
             if not validation['ok']:
                 raise ValueError(validation['reason'])
         with LOCK:
-            if STOP_REQUESTED or SHUTTING_DOWN:
+            if RUN.stop_requested or SHUTTING_DOWN:
                 raise RuntimeError('启动已取消。')
         validate_run(settings, dry, text)
         with LOCK:
-            if STOP_REQUESTED or SHUTTING_DOWN:
+            if RUN.stop_requested or SHUTTING_DOWN:
                 raise RuntimeError('启动已取消。')
             if CONFIG.read_text(encoding='utf-8-sig') != text or SETTINGS != settings:
                 raise RuntimeError('核对期间配置发生变化，本次未启动，请重新核对。')
-            current = RoutePlanner(DATA).current(settings, text)
-            if not current or current['id'] != plan['id']:
-                raise RuntimeError('核对期间路线发生变化，本次未启动。')
+            require_plan(plan['id'], settings, text)
             if dry:
                 settings['dry_checkpoint_task'] = checkpoint_task
             else:
                 settings['checkpoint_fingerprint'] = fingerprint
-            result = _launch_process(settings, plan, dry)
-            PREFLIGHT_ACTIVE = False
-            return result
+            return _launch_process(settings, plan, dry, text)
     except Exception:
         with LOCK:
-            PREFLIGHT_ACTIVE, JOB_DRY = False, False
-            if STOP_REQUESTED or SHUTTING_DOWN:
-                STATUS = '已停止'
-                raise RuntimeError('启动已取消。') from None
-            STATUS = '启动失败 / 未创建进程'
+            cancelled = RUN.stop_requested or SHUTTING_DOWN
+            if cancelled:
+                RUN.stop_requested = True
+            RUN.finish(None)
+        if cancelled:
+            raise RuntimeError('启动已取消。') from None
         raise
 
 
-def _launch_process(settings, plan, dry):
-    global PROC, STATUS, EXIT_CODE, WAITING, COMMAND, LOG, JOB_ACTIVE, JOB_STARTED_MONO
-    global JOB_START_CURSOR, MANAGED_PROCESS_COMMAND, SIGNAL_BUFFER
-    global JOB_PROGRESS, JOB_POINT_TIMES
-    with LOCK:
-        folder = DATA / 'runs' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-        folder.mkdir(parents=True)
-        snapshot = folder / 'settings.json'
-        task_folder = folder / 'task'
-        task_folder.mkdir()
-        copied = task_folder / 'route.json'
-        shutil.copy2(plan['path'], copied)
-        if hashlib.sha256(copied.read_bytes()).hexdigest() != plan['sha256']:
-            raise ValueError('本次路线复制校验失败，未执行主程序')
-        settings['prepared_route'] = {'id': plan['id'], 'path': str(copied),
-                                      'sha256': plan['sha256'], 'source_name': plan['source_name']}
-        prepared = plan['prepared']
-        JOB_POINT_TIMES = list(prepared['point_times'])
-        JOB_PROGRESS = {'uploaded_points': 0, 'point_count': prepared['point_count'], 'percent': 0,
-                        'distance_km': 0, 'total_distance_km': prepared['distance_km'],
-                        'route_time_s': 0, 'duration_s': prepared['duration'], 'plan_id': plan['id']}
-        snapshot.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
-        command = [settings['interpreter'], '-u', str(PROJECT / 'engine.py'), '--settings', str(snapshot), *cli(settings, dry)]
-        MANAGED_PROCESS_COMMAND = command
-        COMMAND = command_preview(settings, dry)['command']
-        LOG = (folder / 'terminal.log').open('w', encoding='utf-8')
-        JOB_START_CURSOR = SEQ
-        EXIT_CODE = None
-        WAITING = False
-        SIGNAL_BUFFER = ''
-        STATUS = '离线检查中' if dry else '运行中'
-        emit('\n' + '─' * 50 + '\n[' + STATUS + '] ' + datetime.now().strftime('%Y-%m-%d %H:%M:%S') + '\n')
-        emit('[命令] ' + subprocess.list2cmdline(COMMAND) + '\n')
-        emit('[执行进程] ' + subprocess.list2cmdline(command) + '\n')
-        emit('[运行配置] 模式=' + settings['mode'] + '，微调=' + str(settings['randomize']) + '\n')
-        emit('[预览一致性] 路线编号=' + plan['id'] + '；SHA256=' + plan['sha256'] + '；执行阶段不再微调\n')
-        if dry:
-            emit('[离线检查] 本地模拟加密与提交流程，不会向服务器上传任何数据。\n')
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1', PYTHONUTF8='1')
-        try:
-            PROC = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            try:
-                threading.Thread(target=read_process, args=(PROC, dry), daemon=True).start()
-            except RuntimeError:
+def _launch_process(settings, plan, dry, text):
+    global PROC, WAITING, COMMAND, LOG, MANAGED_PROCESS_COMMAND, SIGNAL_BUFFER
+    folder = DATA / 'runs' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    task_folder = folder / 'task'
+    task_folder.mkdir(parents=True)
+    copied = task_folder / 'route.json'
+    shutil.copy2(plan['path'], copied)
+    if hashlib.sha256(copied.read_bytes()).hexdigest() != plan['sha256']:
+        raise ValueError('本次路线复制校验失败，未执行主程序')
+    settings['prepared_route'] = {'id': plan['id'], 'path': str(copied),
+                                  'sha256': plan['sha256'], 'source_name': plan['source_name']}
+    snapshot = folder / 'settings.json'
+    snapshot.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
+    command = [settings['interpreter'], '-u', str(PROJECT / 'engine.py'), '--settings', str(snapshot),
+               *cli(settings, dry, frozen_config=True)]
+    MANAGED_PROCESS_COMMAND = command
+    preview = command_preview(settings, dry, available=[], plan=plan)
+    COMMAND = preview['command']
+    LOG = (folder / 'terminal.log').open('w', encoding='utf-8')
+    WAITING = False
+    SIGNAL_BUFFER = ''
+    RUN.attach(plan)
+    emit('\n' + '─' * 50 + '\n[' + RUN.status + '] ' + datetime.now().strftime('%Y-%m-%d %H:%M:%S') + '\n')
+    emit('[执行进程] ' + subprocess.list2cmdline(command) + '\n')
+    emit('[预览一致性] 路线编号=' + plan['id'] + '；SHA256=' + plan['sha256'] + '；执行阶段不再微调\n')
+    if dry:
+        emit('[离线检查] 本地模拟加密与提交流程，不会向服务器上传任何数据。\n')
+    marker = '@@YUNTRAIL_EVENT_' + secrets.token_hex(16) + '@@'
+    env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1', PYTHONUTF8='1',
+               YUNTRAIL_EVENT_MARKER=marker)
+    try:
+        PROC = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        PROC.stdin.write((json.dumps(text, ensure_ascii=False) + '\n').encode('utf-8'))
+        PROC.stdin.flush()
+        threading.Thread(target=read_process, args=(PROC, marker), daemon=True).start()
+    except Exception:
+        if PROC is not None:
+            if PROC.poll() is None:
                 PROC.kill()
-                PROC.communicate()
-                PROC = None
-                raise
-            JOB_ACTIVE, JOB_STARTED_MONO = True, time.monotonic()
-        except Exception:
-            STATUS = '启动失败'
+            PROC.wait()
+            try:
+                PROC.stdin.close()
+            except OSError:
+                pass
+            PROC.stdout.close()
+            PROC = None
+        if LOG is not None:
             LOG.close()
             LOG = None
-            raise
+        raise
     return {**runtime(), 'command': COMMAND, 'runtime_command': command,
-            'cwd': str(ROOT), 'interaction_summary': command_preview(settings, dry)['interaction_summary']}
+            'cwd': str(ROOT), 'interaction_summary': preview['interaction_summary']}
 
 
-def read_process(process, dry):
-    global PROC, STATUS, EXIT_CODE, WAITING, LOG, JOB_ACTIVE, JOB_DRY, JOB_STARTED_MONO
-    global PROGRESS_FROZEN_AGE
+def read_process(process, marker):
+    global PROC, WAITING, LOG
     import codecs
     decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-    tail = ''
-    failed_business = False
+
+    def note_event(event):
+        with LOCK:
+            RUN.accept(event)
+
+    stream = RunOutput(marker, emit, note_event)
     code = None
     try:
         while True:
             chunk = os.read(process.stdout.fileno(), 4096)
             if not chunk:
                 break
-            text = decoder.decode(chunk)
-            tail = (tail + text)[-4000:]
-            if any(marker in tail for marker in ('[业务拒绝]', '[失败]', '[停止]', '[人脸停止]', '[踩点预检拒绝]', '[dry-run 停止门]')):
-                failed_business = True
-            emit(text)
-        rest = decoder.decode(b'', final=True)
-        if rest:
-            emit(rest)
+            stream.feed(decoder.decode(chunk))
+        stream.feed(decoder.decode(b'', final=True))
+        stream.finish()
         code = process.wait()
     except (OSError, ValueError) as exc:
         emit('\n[终端错误] ' + str(exc) + '\n')
@@ -1345,58 +1394,53 @@ def read_process(process, dry):
             except OSError:
                 pass
         code = process.wait()
-        failed_business = True
     finally:
+        process.stdout.close()
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
         with LOCK:
-            if (STOP_REQUESTED or code or failed_business) and PROGRESS_UPDATED_MONO is not None:
-                PROGRESS_FROZEN_AGE = max(0, time.monotonic() - PROGRESS_UPDATED_MONO)
-            EXIT_CODE = code
             WAITING = False
-            JOB_ACTIVE = JOB_DRY = False
-            JOB_STARTED_MONO = None
             PROC = None
-            STATUS = ('已停止' if STOP_REQUESTED else
-                      '离线流程通过 / 路线未通过' if dry and code == DRY_ROUTE_REJECTED else
-                      '离线流程通过 / 路线未核对' if dry and code == DRY_ROUTE_UNCHECKED else
-                      '执行失败 / 请查看日志' if code or failed_business else
-                      '离线流程与路线校验均通过' if dry else '进程已结束 / 请核对终端结果')
-            emit('\n[进程结束] 退出码 ' + str(code) + ' · ' + STATUS + '\n')
-            if LOG:
+            RUN.finish(code)
+            emit('\n[进程结束] 退出码 ' + str(code) + ' · ' + RUN.status + '\n')
+            if LOG is not None:
                 finished_log, LOG = LOG, None
                 try:
                     finished_log.close()
                 except OSError:
                     emit('[启动器] 日志文件关闭失败。\n')
-        process.stdout.close()
-        process.stdin.close()
 
 
-def stop():
-    global STOP_REQUESTED, STATUS
+def stop(*, wait=False):
     with LOCK:
-        if PREFLIGHT_ACTIVE:
-            STOP_REQUESTED = True
-            STATUS = '正在取消启动'
-            return runtime()
-        if not JOB_ACTIVE or PROC is None or PROC.poll() is not None:
+        managed = RUN.preflight or RUN.active
+        if managed:
+            if not RUN.stop_requested and (RUN.preflight or (PROC is not None and PROC.poll() is None)):
+                RUN.request_stop()
+                process = PROC if RUN.active else None
+                if process is not None:
+                    emit('\n[停止] 正在终止任务；不会发送额外 finish 请求。\n')
+            else:
+                process = None
+            terminal = None
+        else:
             process = None
             terminal = TERMINAL if TERMINAL is not None and TERMINAL.busy else None
-        else:
-            STOP_REQUESTED = True
-            STATUS = '停止中'
-            process = PROC
-            terminal = None
-            emit('\n[停止] 正在终止任务；不会发送额外 finish 请求。\n')
     if terminal is not None:
         terminal.stop()
     elif process is not None:
         if os.name == 'nt':
-            result = subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
-                                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
-            if result.returncode and process.poll() is None:
-                process.terminate()
-        else:
+            try:
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if process.poll() is None:
             process.terminate()
+    if wait and managed and not RUN.done.wait(timeout=20):
+        raise RuntimeError('任务尚未停止，请稍后再试。')
     with LOCK:
         return runtime()
 
@@ -1450,20 +1494,79 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, value, code=200, content_type='application/json; charset=utf-8'):
-        raw = json.dumps(value, ensure_ascii=False).encode('utf-8') if content_type.startswith('application/json') else value
+    def response_headers(self, code, content_type, length, headers):
         self.send_response(code)
         self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Content-Length', str(length))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com https://*.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com https://webst01.is.autonavi.com https://webst02.is.autonavi.com https://webst03.is.autonavi.com https://webst04.is.autonavi.com https://tile.openstreetmap.org; connect-src 'self'; frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com https://*.arcgisonline.com https://webrd01.is.autonavi.com https://webrd02.is.autonavi.com https://webrd03.is.autonavi.com https://webrd04.is.autonavi.com https://webst01.is.autonavi.com https://webst02.is.autonavi.com https://webst03.is.autonavi.com https://webst04.is.autonavi.com https://tile.openstreetmap.org; connect-src 'self'; form-action 'self'; frame-ancestors 'none'")
+        extra = {'Referrer-Policy': 'no-referrer'}
+        extra.update(headers)
+        for name, content in extra.items():
+            self.send_header(name, content)
         self.end_headers()
+
+    def reply(self, value, code=200, content_type='application/json; charset=utf-8', headers=()):
+        raw = json.dumps(value, ensure_ascii=False).encode('utf-8') if content_type.startswith('application/json') else value
+        self.response_headers(code, content_type, len(raw), headers)
         try:
             self.wfile.write(raw)
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             pass
+
+    @staticmethod
+    def backup_options(query, *, restore=False):
+        flags = parse_qs(query, keep_blank_values=True, max_num_fields=3)
+        allowed = {'credentials', 'media', 'confirm'} if restore else {'credentials', 'media'}
+        if set(flags) - allowed or any(value not in (['0'], ['1']) for value in flags.values()):
+            raise ValueError('备份选项无效。')
+        options = {'include_credentials': flags.get('credentials') == ['1'], 'include_media': flags.get('media') == ['1']}
+        if restore:
+            options['confirm'] = flags.get('confirm') == ['1']
+        return options
+
+    def download_backup(self, query):
+        options = self.backup_options(query)
+        with PLAN_WRITES, LOCK:
+            if options['include_media'] and PHOTO_LOCK.locked():
+                raise RuntimeError('请等照片处理完成后再备份照片。')
+            archive = data_maintenance().create_backup(**options)
+        with archive:
+            length = archive.seek(0, os.SEEK_END)
+            archive.seek(0)
+            # An explicit ZIP fetch streams bytes to a file picker, not a browser attachment.
+            headers = () if self.headers.get('Accept') == 'application/zip' else (
+                ('Content-Disposition', 'attachment; filename="YunTrail_local_backup.zip"'),
+            )
+            self.response_headers(200, 'application/zip', length, headers)
+            try:
+                shutil.copyfileobj(archive, self.wfile, length=1024 * 1024)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
+
+    def upload_backup(self, parsed):
+        validate_only = parsed.path == '/api/data/restore/validate'
+        options = self.backup_options(parsed.query, restore=True)
+        if not validate_only and not options['confirm']:
+            raise ValueError('恢复前必须显式确认。')
+        if self.headers.get_content_type() != 'application/zip':
+            raise ValueError('请选择 YunTrail 的 ZIP 备份文件。')
+        size = int(self.headers.get('Content-Length', 0))
+        if not 0 < size <= MAX_BACKUP_UPLOAD_BYTES:
+            raise ValueError('备份文件为空或超过大小限制。')
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as archive:
+            remaining = size
+            while remaining:
+                chunk = self.rfile.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ValueError('备份传输不完整，请重新选择文件。')
+                archive.write(chunk)
+                remaining -= len(chunk)
+            archive.seek(0)
+            if validate_only:
+                return data_maintenance().validate_backup(archive)
+            return restore_local_data(archive, options)
 
     @staticmethod
     def _content_type(path):
@@ -1510,29 +1613,83 @@ class Handler(BaseHTTPRequestHandler):
     def valid_key(value):
         return value.isascii() and secrets.compare_digest(value, KEY)
 
-    def authorized(self):
-        return self.local_request() and self.valid_key(self.headers.get('X-Launcher-Key', ''))
+    @property
+    def session_cookie_name(self):
+        # Cookies are host-wide, so separate ports/workspaces need distinct names.
+        return 'yuntrail_panel_' + str(self.server.server_port)
+
+    def panel_session(self):
+        try:
+            cookie = SimpleCookie(self.headers.get('Cookie', ''))
+        except CookieError:
+            return ''
+        value = cookie.get(self.session_cookie_name)
+        if value and self.server.panel_auth.authenticated(value.value):
+            return value.value
+        return ''
+
+    def session_cookie(self, session=''):
+        attributes = 'Path=/; HttpOnly; SameSite=Strict'
+        if not session:
+            attributes += '; Max-Age=0'
+        return ('Set-Cookie', f'{self.session_cookie_name}={session}; {attributes}')
+
+    def redirect(self, path, *headers):
+        self.reply(b'', 303, 'text/plain; charset=utf-8', (('Location', path), *headers))
+
+    def login_page(self, message='', code=200):
+        page = (APP / 'login.html').read_text(encoding='utf-8').replace('__LOGIN_MESSAGE__', escape(message))
+        # Chromium sends an opaque Origin on a no-referrer form navigation.
+        self.reply(page.encode('utf-8'), code, 'text/html; charset=utf-8', (('Referrer-Policy', 'same-origin'),))
+
+    def login(self):
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+            if not 0 < size <= 4096 or self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+                raise ValueError
+            form = parse_qs(self.rfile.read(size).decode('utf-8'), max_num_fields=1)
+        except ValueError:
+            self.login_page('无法读取登录表单，请重新输入密码。', 400)
+            return
+        try:
+            session = self.server.panel_auth.login(form.get('password', [''])[0])
+        except LoginLimited as exc:
+            self.login_page(str(exc), 429)
+            return
+        if session:
+            self.redirect('/', self.session_cookie(session))
+        else:
+            self.login_page('工作台密码不正确。', 401)
 
     def do_GET(self):
+        if not self.local_request():
+            self.reply({'error': '请通过 start.cmd 打开本地工作台。'}, 403)
+            return
         parsed = urlparse(self.path)
+        if parsed.path == '/api/health':
+            if not self.valid_key(self.headers.get('X-Launcher-Key', '')):
+                self.reply({'error': '无法验证本地启动器。'}, 403)
+            else:
+                self.reply({'ok': not SHUTTING_DOWN,
+                            'using_default_password': self.server.panel_auth.using_default_password})
+            return
+        session = self.panel_session()
+        if parsed.path == '/login':
+            if session:
+                self.redirect('/')
+            else:
+                notice = '密码已更改，请用新密码登录。' if parsed.query == 'changed=1' else ''
+                self.login_page(notice)
+            return
         if parsed.path == '/':
-            supplied = parse_qs(parsed.query).get('key', [''])[0]
-            if not self.local_request() or (supplied and not self.valid_key(supplied)):
-                self.reply({'error': '请双击 start.cmd 打开本地工作台'}, 403)
+            if not session:
+                self.redirect('/login')
                 return
-            if not supplied:
-                html = '''<!doctype html><meta charset="utf-8"><title>YunTrail</title>
-<p>请双击 start.cmd 打开本地工作台。</p>
-<script>
-try {
-  const key = sessionStorage.getItem('yuntrail-session');
-  if (key) location.replace('/?key=' + encodeURIComponent(key) + location.hash);
-} catch (_) {}
-</script>'''
-                self.reply(html.encode('utf-8'), content_type='text/html; charset=utf-8')
-                return
-            html = (APP / 'index.html').read_text(encoding='utf-8').replace('__LAUNCHER_KEY__', KEY).replace('__THEME__', ui_state()['theme'])
+            html = (APP / 'index.html').read_text(encoding='utf-8').replace('__THEME__', ui_state()['theme'])
             self.reply(html.encode('utf-8'), content_type='text/html; charset=utf-8')
+            return
+        if not session:
+            self.reply({'error': '请先登录本地工作台。'}, 401)
             return
         static_name = unquote(parsed.path)
         static_path = self._resolve_static(static_name)
@@ -1543,19 +1700,32 @@ try {
                 return
             self.reply({'error': '静态资源不存在'}, 404)
             return
-        if not self.authorized():
-            self.reply({'error': '本地会话验证失败，请从启动器重新打开页面'}, 403)
-            return
         try:
             if parsed.path == '/api/bootstrap':
                 with LOCK:
                     result = bootstrap()
                 self.reply(result)
+            elif parsed.path == '/api/account/config':
+                with LOCK:
+                    self.reply(account_config())
+            elif parsed.path == '/api/diagnostics':
+                with LOCK:
+                    state = runtime()
+                    result = {key: state[key] for key in ('run_mode', 'phase', 'outcome', 'exit_code') if key in state}
+                    progress = state['progress']
+                    if progress:
+                        for key in ('uploaded_points', 'point_count', 'percent'):
+                            result[key] = progress[key]
+                self.reply(result, headers=(('Content-Disposition', 'attachment; filename="YunTrail_diagnostics.json"'),))
             elif parsed.path == '/api/copy':
                 copy_data = json.loads((APP / 'copy.json').read_text(encoding='utf-8'))
                 self.reply(copy_data)
             elif parsed.path == '/api/environment':
                 self.reply(environment_status())
+            elif parsed.path == '/api/data':
+                self.reply(data_maintenance().inventory())
+            elif parsed.path == '/api/data/backup':
+                self.download_backup(parsed.query)
             elif parsed.path == '/api/events':
                 after = int(parse_qs(parsed.query).get('after', ['0'])[0])
                 if after < 0:
@@ -1574,18 +1744,9 @@ try {
                 plan_id = parse_qs(parsed.query).get('id', [''])[0]
                 with LOCK:
                     text = CONFIG.read_text(encoding='utf-8-sig')
-                    task_id = SETTINGS['selected_task_id']
-                    route_ids = {item['route_id'] for item in route_collection(task_id, text)['routes']}
-                    planner = RoutePlanner(DATA)
-                    plan = planner.current(SETTINGS, text) if route_ids else None
-                    if not plan or plan['id'] != plan_id or plan['source_route_id'] not in route_ids:
-                        raise ValueError('本次路线快照不可用，请刷新后再导出。')
+                    plan = require_plan(plan_id, SETTINGS, text)
                     data = json.loads(Path(plan['path']).read_text(encoding='utf-8'))
                 self.reply(data)
-            elif parsed.path == '/api/health':
-                with LOCK:
-                    result = {'ok': True, 'running': running(), 'status': STATUS}
-                self.reply(result)
             else:
                 self.reply({'error': '接口不存在'}, 404)
         except Exception as exc:
@@ -1593,21 +1754,47 @@ try {
 
     def do_POST(self):
         global SHUTTING_DOWN
-        if not self.authorized():
-            self.reply({'error': '本地会话验证失败'}, 403)
+        if not self.local_request():
+            self.reply({'error': '请通过 start.cmd 打开本地工作台。'}, 403)
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == '/login':
+            self.login()
+            return
+        session = self.panel_session()
+        if not session:
+            self.reply({'error': '请先登录本地工作台。'}, 401)
             return
         try:
+            if path in ('/api/data/restore', '/api/data/restore/validate'):
+                self.reply(self.upload_backup(parsed))
+                return
+            if self.headers.get_content_type() != 'application/json':
+                raise ValueError('请求内容必须为 JSON。')
             size = int(self.headers.get('Content-Length', 0))
             if size < 0 or size > 32 * 1024 * 1024:
                 raise ValueError('请求过大')
             body = json.loads(self.rfile.read(size) or b'{}')
             if not isinstance(body, dict):
                 raise ValueError('请求内容必须为 JSON 对象。')
-            path = urlparse(self.path).path
+            if path == '/api/panel/password':
+                self.server.panel_auth.change_password(session, body.get('current_password'), body.get('new_password'))
+                self.reply({'ok': True}, headers=(self.session_cookie(),))
+                return
+            if path == '/api/panel/logout':
+                self.server.panel_auth.logout(session)
+                self.reply({'ok': True}, headers=(self.session_cookie(),))
+                return
             if path == '/api/environment/check':
                 result = environment_check(body)
             elif path == '/api/environment/install':
                 result = environment_install(body)
+            elif path == '/api/environment/install/cancel':
+                result = ENVIRONMENT.cancel_install(body.get('install_id'))
+            elif path == '/api/data/cleanup':
+                with PLAN_WRITES, LOCK:
+                    result = data_maintenance().cleanup(body.get('categories'), confirm=body.get('confirm', False))
             elif path == '/api/save':
                 with LOCK:
                     save(body)
@@ -1641,8 +1828,20 @@ try {
             elif path in ('/api/import-routes', '/api/routes/import'):
                 result = import_routes(body)
             elif path == '/api/command-preview':
-                result = command_preview(body.get('settings', SETTINGS), bool(body.get('dry_run', False)))
+                with LOCK:
+                    text = CONFIG.read_text(encoding='utf-8-sig')
+                    settings = normalize(body.get('settings', SETTINGS), text)
+                    plan_id = body.get('route_plan_id')
+                    plan = (require_plan(plan_id, settings, text) if plan_id else
+                            RoutePlanner(DATA).current(settings, text, source_resolver=route_resolver(settings, text)))
+                    result = command_preview(settings, bool(body.get('dry_run', False)), plan=plan)
+            elif path == '/api/terminal/enable':
+                self.server.panel_auth.enable_terminal(session)
+                result = {'enabled': True}
             elif path == '/api/terminal':
+                if not self.server.panel_auth.terminal_enabled(session):
+                    self.reply({'error': '请先在「运行环境」启用调试终端。'}, 403)
+                    return
                 result = terminal_command(body.get('text', ''))
             elif path == '/api/preview':
                 result = preview(body['path'])
@@ -1653,14 +1852,14 @@ try {
             elif path == '/api/stop':
                 result = stop()
             elif path == '/api/input':
-                result = process_input(body.get('text', ''))
+                result = process_input(body.get('text', ''), terminal_enabled=self.server.panel_auth.terminal_enabled(session))
             elif path == '/api/shutdown':
                 with LOCK:
                     if ENV_INSTALL_ACTIVE:
                         raise RuntimeError('隔离环境安装完成后才能关闭启动器。')
                     SHUTTING_DOWN = True
                 try:
-                    stop()
+                    stop(wait=True)
                     if TERMINAL is not None:
                         TERMINAL.stop()
                 except Exception:
@@ -1673,6 +1872,10 @@ try {
                 self.reply({'error': '接口不存在'}, 404)
                 return
             self.reply(result)
+        except SessionExpired as exc:
+            self.reply({'error': str(exc)}, 401)
+        except HistorySessionExpired as exc:
+            self.reply({'error': str(exc), 'error_kind': 'history_expired'}, 400)
         except AccountRequestError as exc:
             self.reply({'error': str(exc), 'error_kind': exc.kind,
                         'upstream_code': exc.code, 'endpoint': exc.route}, 400)
@@ -1700,11 +1903,22 @@ def main():
         serve_local()
 
 
+def watch_launcher(server, pipe):
+    # Windows closes the parent's write handle even if the terminal is closed forcibly.
+    if pipe is not None:
+        try:
+            os.read(pipe.fileno(), 1)
+        except (OSError, ValueError):
+            pass
+    server.shutdown()
+
+
 def serve_local():
     global SETTINGS, SERVER, SHUTTING_DOWN
     if not CONFIG.exists():
         template = CONFIG.with_name('config.example.ini')
         atomic_write(CONFIG, template.read_text(encoding='utf-8-sig'))
+    COLLECTIONS.scope_for(CONFIG.read_text(encoding='utf-8-sig'))
     for error in COLLECTIONS.finalize_deletions():
         emit(f'[路线收藏] {error}\n')
         print('路线收藏维护失败：', error)
@@ -1720,15 +1934,22 @@ def serve_local():
             print('保存的界面设置无法读取或更新：', exc)
     else:
         atomic_write(settings_path, json.dumps(SETTINGS, ensure_ascii=False, indent=2))
+    panel_auth = PanelAuth(DATA / 'panel_password.json', atomic_write)
     SERVER = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     SERVER.daemon_threads = True
-    url = 'http://127.0.0.1:' + str(SERVER.server_port) + '/?key=' + KEY
-    active = {'pid': os.getpid(), 'url': url, 'key': KEY, 'port': SERVER.server_port}
+    SERVER.panel_auth = panel_auth
+    url = 'http://127.0.0.1:' + str(SERVER.server_port) + '/'
+    watch_owner = '--watch-launcher' in sys.argv
+    owner_id = os.environ.pop('YUNTRAIL_LAUNCH_ID', '') if watch_owner else ''
+    active = {'pid': os.getpid(), 'url': url, 'key': KEY, 'port': SERVER.server_port, 'owner_id': owner_id}
     atomic_write(DATA / 'active.json', json.dumps(active))
     print('YunTrail · 本地工作台已启动（仅监听本机）。')
     print('工作目录：', PROJECT)
-    print('关闭网页不会中断后台运行，彻底退出请点击「运行环境」里的「安全退出程序」。')
+    print('关闭网页不会停止本地服务。')
     try:
+        if watch_owner:
+            threading.Thread(target=watch_launcher, args=(SERVER, sys.stdin),
+                             name='launcher-lifetime', daemon=True).start()
         if '--no-browser' not in sys.argv:
             try:
                 webbrowser.open(url)
@@ -1738,16 +1959,18 @@ def serve_local():
     except KeyboardInterrupt:
         pass
     finally:
+        SERVER.server_close()
         with LOCK:
             SHUTTING_DOWN = True
         try:
-            stop()
+            if ENV_INSTALL_ACTIVE:
+                ENVIRONMENT.cancel_install()
+            stop(wait=True)
             if TERMINAL is not None:
                 TERMINAL.stop()
             for error in COLLECTIONS.finalize_deletions():
                 print('路线收藏维护失败：', error)
         finally:
-            SERVER.server_close()
             try:
                 if json.loads((DATA / 'active.json').read_text())['pid'] == os.getpid():
                     (DATA / 'active.json').unlink()

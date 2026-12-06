@@ -1,5 +1,11 @@
 {
   "schema_version": 1,
+  "verified_core_on_windows": {
+    "python": "3.11.4",
+    "requests": "2.32.3",
+    "gmssl": "3.2.2",
+    "pillow": "11.2.1"
+  },
   "runtime": {
     "python_version": "3.13.17",
     "minimum_compatible_version": "3.10.0",

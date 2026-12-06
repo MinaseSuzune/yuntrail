@@ -1,62 +1,78 @@
-from collections import deque
+import json
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'launcher'))
+sys.path.insert(0, str(ROOT))
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'launcher'))
 import server
+from run_state import ManagedRun, RunOutput
 
 
 class ProgressTest(unittest.TestCase):
     def setUp(self):
-        globals_patch = patch.multiple(server,
-            JOB_ACTIVE=True, JOB_DRY=False, JOB_STARTED_MONO=None, PREFLIGHT_ACTIVE=False,
-            TERMINAL=None, LOG=None, SEQ=0, EVENTS=deque(maxlen=3), SIGNAL_BUFFER='',
-            JOB_PROGRESS={'uploaded_points': 0, 'point_count': 291, 'percent': 0,
-                          'distance_km': 0, 'total_distance_km': 2.16,
-                          'route_time_s': 0, 'duration_s': 544},
-            JOB_POINT_TIMES=[i * 2 for i in range(291)], PROGRESS_BUFFER='')
-        globals_patch.start()
-        self.addCleanup(globals_patch.stop)
-        clock_patch = patch.object(server.time, 'monotonic', return_value=100)
-        self.clock = clock_patch.start()
-        self.addCleanup(clock_patch.stop)
-        progress_time = patch.multiple(server, PROGRESS_UPDATED_MONO=None, PROGRESS_FROZEN_AGE=None)
-        progress_time.start()
-        self.addCleanup(progress_time.stop)
+        self.run = ManagedRun()
+        patcher = patch.multiple(server, RUN=self.run, LAST_KIND='managed', TERMINAL=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.launch()
 
-    def test_fragmented_output_updates_progress_from_the_terminal(self):
-        server.emit('[进度] 50/291 点 (17.')
-        self.assertEqual(server.runtime()['progress']['percent'], 0)
-        server.emit('2%) · 0.36 km · 等待 18.69 秒\n')
+    def launch(self, dry=False):
+        self.run.begin(dry)
+        self.run.attach({'id': 'test-plan', 'prepared': {'point_count': 291, 'distance_km': 5, 'duration': 580}})
+
+    def event(self, uploaded, count=291):
+        return {'type': 'progress', 'phase': 'uploading', 'confirmed_uploaded_points': uploaded,
+                'point_count': count, 'distance_km': .42, 'route_time_s': 2 * (uploaded - 1)}
+
+    def test_fragmented_output_preserves_prompt_and_updates_confirmed_progress(self):
+        ordinary = []
+        marker = '@@test-run-marker@@'
+        stream = RunOutput(marker, ordinary.append, self.run.accept)
+        line = marker + json.dumps(self.event(30)) + '\n'
+        stream.feed('please confirm: ' + line[:7])
+        self.assertEqual(ordinary, ['please confirm: '])
+        stream.feed(line[7:35])
+        stream.feed(line[35:] + '[进度] 30/291 点\n')
+        stream.finish()
+        self.assertEqual(''.join(ordinary), 'please confirm: [进度] 30/291 点\n')
         progress = server.runtime()['progress']
-        self.assertEqual(progress['percent'], 17.2)
-        self.assertEqual(progress['uploaded_points'], 50)
-        self.assertEqual(progress['distance_km'], .36)
-        self.assertEqual(progress['route_time_s'], 98)
-        self.assertEqual(progress['animation']['from']['uploaded_points'], 0)
-        self.assertEqual(progress['animation']['duration_s'], 18.69)
-        self.clock.return_value = 109
-        self.assertEqual(server.runtime()['progress']['animation']['elapsed_s'], 9)
+        self.assertEqual(progress['uploaded_points'], 30)
+        self.assertEqual(progress['percent'], 10.3)
+        self.assertEqual(progress['route_time_s'], 58)
+        self.assertNotIn('animation', progress)
 
-    def test_snapshot_survives_log_eviction_and_cannot_be_mutated_by_a_caller(self):
-        server.emit('[进度] 50/291 点 (17.2%) · 0.36 km · 等待 18.69 秒\n')
-        for _ in range(5):
-            server.emit('unrelated output\n')
+    def test_snapshot_cannot_be_mutated_by_a_caller(self):
+        self.run.accept(self.event(50))
         snapshot = server.runtime()['progress']
-        self.assertEqual(snapshot['percent'], 17.2)
-        snapshot['percent'] = 99
-        snapshot['animation']['from']['uploaded_points'] = 1000
-        self.assertEqual(server.runtime()['progress']['percent'], 17.2)
-        self.assertEqual(server.runtime()['progress']['animation']['from']['uploaded_points'], 0)
+        snapshot['uploaded_points'] = 1
+        self.assertEqual(server.runtime()['progress']['uploaded_points'], 50)
 
-    def test_wrong_run_and_regressing_progress_are_ignored(self):
-        server.emit('[进度] 50/291 点 (17.2%) · 0.36 km · 等待 18.69 秒\n')
-        server.emit('[进度] 60/999 点 (6.0%) · 0.50 km · 等待 1.00 秒\n')
-        server.emit('[进度] 40/291 点 (13.7%) · 0.29 km · 等待 1.00 秒\n')
+    def test_wrong_count_and_regressing_progress_are_ignored(self):
+        self.run.accept(self.event(50))
+        self.run.accept(self.event(300, count=300))
+        self.run.accept(self.event(40))
         self.assertEqual(server.runtime()['progress']['uploaded_points'], 50)
-        server.JOB_ACTIVE = False
-        server.emit('[进度] 291/291 点 (100.0%) · 2.16 km · 等待 0.00 秒\n')
-        self.assertEqual(server.runtime()['progress']['uploaded_points'], 50)
+
+    def test_stop_after_remote_start_keeps_result_unknown(self):
+        self.run.accept({'type': 'phase', 'phase': 'starting'})
+        self.run.request_stop()
+        self.run.finish(-1)
+        result = server.runtime()
+        self.assertEqual(result['phase'], 'finished')
+        self.assertEqual(result['outcome'], 'unknown')
+        self.assertFalse(result['running'])
+        self.assertIn('本机已停止', result['status'])
+
+    def test_completed_dry_run_is_not_reported_as_formal_progress(self):
+        self.launch(dry=True)
+        self.run.accept(self.event(291))
+        self.run.finish(0)
+        result = server.runtime()
+        self.assertTrue(result['dry_run'])
+        self.assertEqual(result['run_mode'], 'offline')
+        self.assertEqual(result['outcome'], 'offline_ok')
+        self.assertFalse(result['running'])

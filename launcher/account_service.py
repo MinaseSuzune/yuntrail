@@ -25,6 +25,9 @@ POINT_FIELDS = ('point', 'runTime', 'runMileage', 'runStep', 'speed', 'isFence',
                 'isMock', 'runStatus', 'index')
 DATE_FIELDS = ('recordEndTime', 'endTime', 'recordStartTime', 'startTime')
 UNKNOWN_DATE = '未知年份-未知月-未知日'
+SCHOOL_TIMEZONE = timezone(timedelta(hours=8))
+HISTORY_SESSION_TTL = 1800
+HISTORY_SESSION_LIMIT = 8
 SOURCE_TASK_ID_FIELDS = ('raId', 'taskId', 'task_id', 'runTaskId', 'run_task_id',
                         'runAreaId', 'run_area_id', 'sourceTaskId', 'source_task_id')
 SOURCE_TASK_NAME_FIELDS = ('raName', 'raRunAreaName', 'runAreaName', 'areaName',
@@ -99,7 +102,7 @@ def duration_seconds(value):
 
 
 def _epoch_date(value):
-    """Read Unix seconds or milliseconds only in date-valued fields."""
+    """Read Unix seconds or milliseconds in the school's calendar timezone."""
     number = _number(value)
     if number is None:
         return None
@@ -111,15 +114,21 @@ def _epoch_date(value):
     else:
         return None
     try:
-        return datetime.fromtimestamp(seconds, tz=timezone.utc).date()
+        return datetime.fromtimestamp(seconds, tz=SCHOOL_TIMEZONE).date()
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def _calendar_date(value):
+    if value.tzinfo is not None:
+        return value.astimezone(SCHOOL_TIMEZONE).date()
+    return value.date()
 
 
 def _date_value(value, allow_epoch=False):
     """Return a complete date or an explicit (optional month, day) fragment."""
     if isinstance(value, datetime):
-        return ('full', value.date())
+        return ('full', _calendar_date(value))
     if isinstance(value, Date):
         return ('full', value)
     if value is None or isinstance(value, bool):
@@ -148,7 +157,7 @@ def _date_value(value, allow_epoch=False):
     iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
     try:
         parsed = datetime.fromisoformat(iso)
-        return ('full', parsed.date())
+        return ('full', _calendar_date(parsed))
     except ValueError:
         try:
             return ('full', Date.fromisoformat(text))
@@ -371,7 +380,20 @@ class RemoteDecodeError(ValueError):
 
 
 class RemoteBusinessError(ValueError):
-    pass
+    def __init__(self, code=None):
+        self.code = code
+        super().__init__('Business request rejected')
+
+
+class RemoteHttpError(ValueError):
+    def __init__(self, status=None):
+        self.status = status
+        super().__init__('HTTP request failed')
+
+
+def _safe_numeric_code(value):
+    text = str(value) if not isinstance(value, bool) and value is not None else ''
+    return int(text) if re.fullmatch(r'\d{1,6}', text) else None
 
 
 def configure_interpreter(provider):
@@ -418,10 +440,12 @@ def _selected_call(interpreter, payload):
         raise SelectedEnvironmentError(_environment_message())
     if kind == 'InsecureTransportError':
         raise InsecureTransportError()
+    if kind == 'HttpStatusException':
+        raise RemoteHttpError(_safe_numeric_code(reply.get('status')))
     if 'Decode' in kind:
         raise RemoteDecodeError('Decode failed')
     if 'Business' in kind:
-        raise RemoteBusinessError('Business request rejected')
+        raise RemoteBusinessError(_safe_numeric_code(reply.get('code')))
     if payload.get('operation') == 'login':
         raise ValueError('这次登录没有完成，请检查账号、密码和网络后再试。')
     raise ConnectionError('Selected-runtime request failed')
@@ -461,7 +485,12 @@ def _selected_runtime_main():
         reply = {'ok':True, 'result':result}
     except Exception as exc:
         # Never return exception bodies: upstream errors can echo credentials.
-        reply = {'ok':False, 'kind':type(exc).__name__}
+        kind = type(exc).__name__
+        reply = {'ok':False, 'kind':kind}
+        if kind == 'HttpStatusException':
+            reply['status'] = _safe_numeric_code(getattr(exc, 'status', None))
+        elif kind == 'BusinessException':
+            reply['code'] = _safe_numeric_code(getattr(exc, 'code', None))
     finally:
         if isinstance(payload, dict):
             payload.clear()
@@ -516,8 +545,7 @@ class AccountRequestError(ValueError):
     def __init__(self, kind, route, code=None):
         self.kind = kind
         self.route = route if route in ACCOUNT_READ_ROUTES else ''
-        text_code = str(code) if not isinstance(code, bool) else ''
-        self.code = int(text_code) if re.fullmatch(r'\d{1,6}', text_code) else None
+        self.code = _safe_numeric_code(code)
         key = {'server': 'request_server_error', 'auth': 'request_auth_error',
                'permission': 'request_permission_error', 'rejected': 'request_rejected',
                'network': 'request_network_error', 'decode': 'request_decode_error'}[kind]
@@ -582,13 +610,18 @@ def route_template(result):
     return {'msg': 'route', 'code': 200, 'data': clean}
 
 
+class HistorySessionExpired(ValueError):
+    pass
+
+
 class HistoryService:
-    """One ephemeral account session, bound to the current saved configuration."""
+    """Bounded ephemeral account sessions, each bound to its saved configuration."""
     def __init__(self, transport=None, clock=time.monotonic):
         self.transport = transport
         self.clock = clock
         self.lock = threading.RLock()
         self.session = None
+        self.sessions = {}
 
     @staticmethod
     def fingerprint(text):
@@ -598,20 +631,34 @@ class HistoryService:
 
     def invalidate(self):
         with self.lock:
+            self.sessions.clear()
+            self.session = None
+
+    def _prune_sessions(self, now):
+        expired = [session_id for session_id, session in self.sessions.items()
+                   if now - session['created'] >= HISTORY_SESSION_TTL]
+        for session_id in expired:
+            self.sessions.pop(session_id, None)
+        if self.session is not None and self.session['id'] in expired:
             self.session = None
 
     def _session(self, text, session_id):
-        s = self.session
-        if not isinstance(session_id, str) or not session_id or not s or s['id'] != session_id or self.clock() - s['created'] >= 1800:
-            raise ValueError('本次查询已过期，请重新点击「读取历史记录」。')
+        now = self.clock()
+        self._prune_sessions(now)
+        s = self.sessions.get(session_id) if isinstance(session_id, str) and session_id else None
+        if s is None:
+            raise HistorySessionExpired('本次查询已过期，请重新点击「读取历史记录」。')
         if s['fingerprint'] != self.fingerprint(text):
-            self.session = None
+            self.sessions.pop(session_id, None)
+            if self.session is s:
+                self.session = None
             raise ValueError('账号资料已经改变，请重新查询历史路线。')
         return s
 
     def terms(self, text):
         with self.lock:
-            self.session = None
+            now = self.clock()
+            self._prune_sessions(now)
             client = client_for(text, self.transport)
             rows = response(client, '/run/listXnYearXqByStudentId').get('data')
             if rows is None:
@@ -622,12 +669,23 @@ class HistoryService:
             for row in rows:
                 if isinstance(row, dict) and row.get('value'):
                     terms[secrets.token_hex(8)] = row
-            self.session = {'id': secrets.token_hex(16), 'fingerprint': self.fingerprint(text),
-                            'created': self.clock(), 'client': client, 'terms': terms, 'records': {},
-                            'details': {}, 'raw_details': {}, 'areas': {}}
-            return {'session_id': self.session['id'],
+            while len(self.sessions) >= HISTORY_SESSION_LIMIT:
+                oldest_id = next(iter(self.sessions))
+                oldest = self.sessions.pop(oldest_id)
+                if self.session is oldest:
+                    self.session = None
+            session = {'id': secrets.token_hex(16), 'fingerprint': self.fingerprint(text),
+                       'created': now, 'client': client, 'terms': terms, 'records': {},
+                       'details': {}, 'raw_details': {}, 'areas': {}}
+            self.sessions[session['id']] = session
+            self.session = session
+            return {'session_id': session['id'],
                     'terms': [{'key': key, 'label': str(row.get('key') or '未命名学期'),
-                               'period': str(row.get('sjd') or '')} for key, row in terms.items()]}
+                               'period': str(row.get('sjd') or ''),
+                               'identity': hashlib.sha256(json.dumps(
+                                   row['value'], ensure_ascii=False, sort_keys=True,
+                                   separators=(',', ':')).encode('utf-8')).hexdigest()[:24]}
+                              for key, row in terms.items()]}
 
     def records(self, text, session_id, term_key):
         with self.lock:

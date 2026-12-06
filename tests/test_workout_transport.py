@@ -1,3 +1,4 @@
+from http.cookiejar import CookieJar
 import io
 import json
 import math
@@ -10,7 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 import test_account_transport
 from test_account_transport import ROOT
@@ -67,7 +69,9 @@ class WorkoutTransportTest(unittest.TestCase):
         self.assertEqual(state['progress']['uploaded_points'], 21)
         self.assertEqual(state['progress']['percent'], 100)
         self.assertEqual(state['progress']['route_time_s'], 2)
+        self.assertEqual(state['outcome'], 'accepted')
         paths = [path for path, _ in self.school.calls]
+        self.assertEqual(paths.count('/m-api/run/getHomeRunInfo'), 2)
         self.assertEqual(paths.count('/m-api/run/start'), 1)
         self.assertEqual(paths.count('/m-api/run/splitPointCheating'), 3)
         self.assertEqual(paths.count('/m-api/run/isStandard'), 1)
@@ -79,6 +83,7 @@ class WorkoutTransportTest(unittest.TestCase):
         self.assertNotEqual(state['exit_code'], 0)
         self.assertEqual(state['progress']['uploaded_points'], 20)
         self.assertEqual(state['progress']['percent'], 95.2)
+        self.assertEqual(state['outcome'], 'rejected')
         self.assertNotIn('/m-api/run/finish', [path for path, _ in self.school.calls])
 
     def launch_workout(self):
@@ -107,24 +112,36 @@ class WorkoutTransportTest(unittest.TestCase):
                     active_path = root / '.launcher/active.json'
                     self.wait_for(active_path.is_file)
                     active = json.loads(active_path.read_text(encoding='utf-8'))
-                    opener = build_opener(ProxyHandler({}))
+                    opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+                    base = f'http://127.0.0.1:{active["port"]}'
+                    login = Request(base + '/login', data=urlencode({'password': 'yuntrill-local'}).encode())
+                    with opener.open(login, timeout=20) as response:
+                        self.assertEqual(response.url, base + '/')
 
                     def api(path, body=None):
-                        request = Request(f'http://127.0.0.1:{active["port"]}' + path,
+                        request = Request(base + path,
                                           data=None if body is None else json.dumps(body).encode(),
-                                          headers={'X-Launcher-Key': active['key'], 'Content-Type': 'application/json'})
+                                          headers={'Content-Type': 'application/json'})
                         with opener.open(request, timeout=20) as response:
                             return json.load(response)
 
                     tasks = api('/api/account/tasks', {})
                     api('/api/save', {'settings': dict(tasks['settings'], randomize=False), 'revision': tasks['revision']})
-                    api('/api/routes/import', {'files': [{'name': 'test.json', 'content': json.dumps(route)}]})
+                    imported = api('/api/routes/import', {'files': [
+                        {'name': 'test.json', 'content': json.dumps(route)},
+                        {'name': 'invalid.json', 'content': '{'},
+                    ]})
+                    self.assertEqual(len(imported['imported']), 1)
+                    self.assertEqual([item['name'] for item in imported['rejected']], ['invalid.json'])
                     plan = api('/api/route/prepare', {})['plan']
+                    other_tab_plan = api('/api/route/prepare', {})['plan']
+                    self.assertNotEqual(plan['id'], other_tab_plan['id'])
                     self.assertTrue(plan['checkpoint']['validation']['ok'])
                     started = api('/api/run', {'route_plan_id': plan['id'], 'dry_run': False,
                                               'checkpoint_fingerprint': plan['checkpoint']['task']['fingerprint']})
                     self.assertTrue(started['running'])
                     self.assertEqual(started['progress']['percent'], 0)
+                    self.assertEqual(started['progress']['plan_id'], plan['id'])
 
                     def finished():
                         state = api('/api/events?after=' + str(started['job_start_cursor']))

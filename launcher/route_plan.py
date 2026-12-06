@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from route_geometry import (RouteGeometryError, edit_task_coordinates,
                             generate_distance_route)
 from core.route_validation import validate_route_data
+from route_collections import RouteCollections
 
 CODE_ROOT = Path(__file__).resolve().parent.parent
 _DRIFT = None
@@ -37,10 +38,10 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def inputs(settings, config_text):
+def _legacy_inputs(settings, config_text, *, folder_override=None):
     conf = configparser.ConfigParser(interpolation=None)
     conf.read_string(config_text)
-    folder = Path(settings['task_dir']).resolve()
+    folder = Path(folder_override or settings['task_dir']).resolve()
     if not folder.is_dir():
         raise ValueError('路线文件夹不存在')
     files = sorted(folder.iterdir(), key=lambda p: p.name)
@@ -73,6 +74,88 @@ def inputs(settings, config_text):
     return fingerprint, assets, conf
 
 
+def _collection_source(source, settings):
+    if not isinstance(source, dict):
+        raise ValueError('收藏路线来源无效')
+    route_id = source.get('route_id')
+    name = source.get('name')
+    raw = source.get('raw')
+    if (not isinstance(route_id, str) or not re.fullmatch(r'[a-f0-9]{32}', route_id) or
+            not isinstance(name, str) or not isinstance(raw, bytes)):
+        raise ValueError('收藏路线来源无效')
+    content_id = sha(raw)
+    if source.get('content_sha256') != content_id:
+        raise ValueError('收藏路线原始内容校验失败')
+    selected = str(settings.get('selected_route_id') or '')
+    if selected and selected != route_id:
+        raise ValueError('当前选中路线与预览来源不一致')
+    return {'path': 'collection:' + route_id, 'name': name,
+            'route_id': route_id, 'sha256': content_id,
+            'content_sha256': content_id, 'raw': raw, 'kind': 'collection'}
+
+
+def inputs(settings, config_text, *, route_source=None, source_path=None, rng=None):
+    conf = configparser.ConfigParser(interpolation=None)
+    conf.read_string(config_text)
+    if route_source is not None:
+        source = _collection_source(route_source, settings)
+        folder = None
+    else:
+        folder = Path(settings['task_dir']).expanduser().resolve()
+        if not folder.is_dir():
+            raise ValueError('路线文件夹不存在')
+        files = sorted(folder.iterdir(), key=lambda path: path.name)
+        if not files or any(not path.is_file() or path.suffix.lower() != '.json' for path in files):
+            raise ValueError('路线文件夹必须只包含打表 JSON 文件')
+        if source_path is not None:
+            path = Path(source_path).expanduser().resolve()
+            if not path.is_relative_to(folder):
+                raise ValueError('路线来源路径无效')
+            index = next((i for i, candidate in enumerate(files) if candidate.resolve() == path), -1)
+        else:
+            selected = str(settings.get('selected_route_id') or '')
+            if 'selected_route_id' in settings:
+                index = next((i for i, path in enumerate(files) if path.stem == selected), -2) if selected else -1
+            else:
+                index = int(settings.get('route_index', -1))
+            if index == -1:
+                chooser = rng or random.SystemRandom()
+                index = chooser.randrange(len(files))
+        if index < 0 or index >= len(files):
+            raise ValueError('选择的路线不存在')
+        path = files[index]
+        if path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError('路线文件过大：' + path.name)
+        raw = path.read_bytes()
+        source = {'path': str(path), 'name': path.name, 'route_id': path.stem,
+                  'sha256': sha(raw), 'content_sha256': sha(raw), 'raw': raw,
+                  'kind': 'file', 'index': index}
+
+    run = dict(conf.items('Run'))
+    route_strategy = settings.get('route_strategy', 'original')
+    if route_strategy not in ('original', 'distance'):
+        raise ValueError('路线策略必须是 original 或 distance')
+    distance_min_km = float(settings.get('distance_min_km', _DEFAULT_DISTANCE_MIN_KM))
+    distance_max_km = float(settings.get('distance_max_km', _DEFAULT_DISTANCE_MAX_KM))
+    if (not math.isfinite(distance_min_km) or not math.isfinite(distance_max_km) or
+            distance_min_km <= 0 or distance_max_km <= 0 or
+            distance_min_km > distance_max_km):
+        raise ValueError('最小、最大里程都需要大于零，且最小值不能超过最大值')
+    source_identity = {'kind': source['kind'], 'route_id': source['route_id'],
+                       'sha256': source['sha256']}
+    if source['kind'] == 'file':
+        source_identity['name'] = source['name']
+    identity = {'mode': settings['mode'], 'folder': str(folder) if folder is not None else None,
+                'selected_route_id': str(settings.get('selected_route_id', '')),
+                'randomize': bool(settings['randomize']), 'route_strategy': route_strategy,
+                'distance_min_km': distance_min_km, 'distance_max_km': distance_max_km,
+                'task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
+                'school_scope': RouteCollections.account_scope(config_text),
+                'run': run, 'source': source_identity}
+    fingerprint = sha(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode('utf-8'))
+    return fingerprint, [source], conf
+
+
 def summary(data):
     body = data['data']
     points = body['pointsList']
@@ -89,8 +172,12 @@ def summary(data):
 
 class RoutePlanner:
     def __init__(self, data_root):
-        self.root = Path(data_root) / 'route_plans'
-        self.pointer = Path(data_root) / 'current_route_plan.json'
+        base = os.path.abspath(os.path.expanduser(os.fspath(data_root)))
+        if os.name == 'nt' and not base.startswith('\\\\?\\'):
+            base = '\\\\?\\UNC\\' + base[2:] if base.startswith('\\\\') else '\\\\?\\' + base
+        data_root = Path(base).resolve()
+        self.root = data_root / 'route_plans'
+        self.pointer = data_root / 'current_route_plan.json'
 
     def _folder(self, plan_id):
         if not isinstance(plan_id, str) or not re.fullmatch(r'[a-f0-9]{32}', plan_id):
@@ -143,26 +230,16 @@ class RoutePlanner:
         self._advance_pointer(plan_id)
         return plan
 
-    def generate(self, settings, config_text):
+    def generate(self, settings, config_text, route_source=None):
         with _PLAN_LOCK:
             if settings['mode'] != 'table':
                 raise ValueError('本次路线预览只适用于打表模式')
-            fingerprint, assets, conf = inputs(settings, config_text)
             seed = secrets.randbits(64)
             rng = random.Random(seed)
-            selected = str(settings.get('selected_route_id') or '')
-            if 'selected_route_id' in settings:
-                index = next((i for i,asset in enumerate(assets) if Path(asset['name']).stem == selected), -2) if selected else -1
-            else:
-                index = int(settings.get('route_index', -1))
-            if index == -1:
-                index = rng.randrange(len(assets))
-            if index < 0 or index >= len(assets):
-                raise ValueError('选择的路线不存在')
-            source = assets[index]
-            raw = Path(source['path']).read_bytes()
-            if sha(raw) != source['sha256']:
-                raise ValueError('模板刚刚发生变化，请再次刷新')
+            fingerprint, assets, conf = inputs(settings, config_text,
+                                               route_source=route_source, rng=rng)
+            source = assets[0]
+            raw = source['raw']
             original = json.loads(raw.decode('utf-8-sig'))
             validate_route_data(original)
             route_strategy = settings.get('route_strategy', 'original')
@@ -198,8 +275,11 @@ class RoutePlanner:
             original_summary, prepared = summary(original), summary(task)
             plan_id = secrets.token_hex(16)
             plan = {'id': plan_id, 'created_at': datetime.now(timezone.utc).isoformat(),
-                    'seed': str(seed), 'fingerprint': fingerprint,
-                    'source_name': source['name'], 'source_route_id': Path(source['name']).stem, 'source_task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')), 'source_index': index,
+                    'seed': str(seed), 'fingerprint': fingerprint, 'fingerprint_version': 2,
+                    'source_kind': source['kind'], 'source_content_sha256': source['content_sha256'],
+                    'source_name': source['name'], 'source_route_id': source['route_id'],
+                    'source_task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
+                    'source_index': source.get('index', 0),
                     'source_path': source['path'], 'original': original_summary,
                     'prepared': prepared, 'randomize': bool(settings['randomize']),
                     'strategy': route_strategy, 'geometry': geometry,
@@ -213,12 +293,38 @@ class RoutePlanner:
                                            if settings['randomize'] and route_strategy == 'distance' else {})}
             return self._save_new_plan(task, plan)
 
-    def validate(self, plan_id, settings, config_text):
+    def validate(self, plan_id, settings, config_text, source_resolver=None):
         folder = self._folder(plan_id)
         try:
             plan = json.loads((folder / 'meta.json').read_text(encoding='utf-8'))
+            if not isinstance(plan, dict) or plan.get('id') != plan_id:
+                raise ValueError('路线快照编号不匹配')
             if settings is not None:
-                fingerprint, _, _ = inputs(settings, config_text)
+                if plan.get('fingerprint_version') == 2:
+                    if plan.get('source_kind') == 'collection':
+                        if not callable(source_resolver):
+                            raise ValueError('收藏路线来源不可用，请刷新路线预览')
+                        route_source = source_resolver(plan.get('source_route_id'))
+                        fingerprint, _, _ = inputs(settings, config_text,
+                                                   route_source=route_source)
+                    elif plan.get('source_kind') == 'file':
+                        fingerprint, _, _ = inputs(settings, config_text,
+                                                   source_path=plan['source_path'])
+                    else:
+                        raise ValueError('路线预览来源无效')
+                else:
+                    legacy_folder = None
+                    source_path = plan.get('source_path')
+                    if isinstance(source_path, str):
+                        candidate = Path(source_path).expanduser().resolve()
+                        current_folder = Path(settings['task_dir']).expanduser().resolve()
+                        collection_root = (self.root.parent / 'route_collections').resolve()
+                        candidate_folder = candidate.parent
+                        if (candidate_folder == current_folder or
+                                candidate_folder.is_relative_to(collection_root)):
+                            legacy_folder = candidate_folder
+                    fingerprint, _, _ = _legacy_inputs(settings, config_text,
+                                                       folder_override=legacy_folder)
                 if plan['fingerprint'] != fingerprint:
                     raise ValueError('路线或微调参数已有变动，请点击「刷新路线」重新生成')
             path = folder / 'task/route.json'
@@ -231,27 +337,24 @@ class RoutePlanner:
         except (FileNotFoundError, KeyError, json.JSONDecodeError) as exc:
             raise ValueError('当前路线预览不可用，请点击「刷新路线」') from exc
 
-    def current(self, settings, config_text):
+    def current(self, settings, config_text, source_resolver=None):
         with _PLAN_LOCK:
             plan_id = self._pointer_id()
             if not plan_id:
                 return None
             try:
-                return self.validate(plan_id, settings, config_text)
+                return self.validate(plan_id, settings, config_text, source_resolver)
             except (OSError, ValueError, KeyError):
                 return None
 
-    def edit(self, base_id, coordinates, settings, config_text):
+    def edit(self, base_id, coordinates, settings, config_text, source_resolver=None):
         """Save coordinate edits as a new immutable plan version.
 
-        ``base_id`` is a compare-and-swap token: a stale editor cannot replace a
-        newer current plan. Timing and steps are recalculated from the source
-        pace/cadence profile without applying random drift.
+        A later preview does not invalidate this plan ID. Timing and steps are
+        recalculated from the source pace/cadence profile without random drift.
         """
         with _PLAN_LOCK:
-            if self._pointer_id() != base_id:
-                raise ValueError('路线版本已变化，请刷新后再保存编辑')
-            base = self.validate(base_id, settings, config_text)
+            base = self.validate(base_id, settings, config_text, source_resolver)
             source_task = json.loads(Path(base['path']).read_text(encoding='utf-8'))
             edited_task = edit_task_coordinates(source_task, coordinates)
             new_id = secrets.token_hex(16)
@@ -270,14 +373,12 @@ class RoutePlanner:
                                       'source_cadence': edited_task['data']['recodeCadence']}})
             return self._save_new_plan(edited_task, plan)
 
-    def restore(self, base_id, settings, config_text):
+    def restore(self, base_id, settings, config_text, source_resolver=None):
         """Create a new version from the initially generated root snapshot."""
         with _PLAN_LOCK:
-            if self._pointer_id() != base_id:
-                raise ValueError('路线版本已变化，请刷新后再恢复')
-            base = self.validate(base_id, settings, config_text)
+            base = self.validate(base_id, settings, config_text, source_resolver)
             root_id = base.get('root_id') or base_id
-            root = self.validate(root_id, settings, config_text)
+            root = self.validate(root_id, settings, config_text, source_resolver)
             root_task = json.loads(Path(root['path']).read_text(encoding='utf-8'))
             new_id = secrets.token_hex(16)
             plan = {key: value for key, value in root.items()

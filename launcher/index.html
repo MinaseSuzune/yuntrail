@@ -42,17 +42,19 @@
     </header>
 
     <!-- Ultra-Minimalist Top Slim Progress Hairline (Hidden when idle; expands details on hover!) -->
-    <div class="slim-progress-wrap" id="slim-progress-wrap" aria-live="polite">
+    <div class="slim-progress-wrap" id="slim-progress-wrap">
       <div class="slim-progress-hit">
-        <div class="slim-progress-track">
+        <div class="slim-progress-track" id="mph-progress" role="progressbar" aria-label="路线进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div class="slim-progress-fill" id="mph-fill"></div>
         </div>
         <div class="slim-progress-detail">
+          <span id="mph-status"></span>
           <span id="mph-dist">0.00 / -- KM</span>
           <span class="slim-progress-pct" id="mph-pct">0.0%</span>
           <span id="mph-time" title="运行轨迹时长 / 总轨迹时长，按上传确认校准">00:00 / --:--</span>
         </div>
       </div>
+      <span class="sr-only" id="mph-announcement" role="status" aria-live="polite" aria-atomic="true"></span>
     </div>
 
     <!-- 5-Step Onboarding Ribbon (Next/Prev auto-navigates directly to that step's page!) -->
@@ -183,6 +185,7 @@
             </div>
             <div class="canvas-caption">
               <span id="cursor-coords">等待载入路线</span>
+              <span id="map-tile-status" class="map-tile-status" role="status" hidden></span>
               <button type="button" id="btn-tile-switch" hidden>底图：高德中文</button>
               <button type="button" id="btn-map-recenter" hidden>定位任务区</button>
               <button type="button" id="btn-reshuffle">重置视角</button>
@@ -210,7 +213,10 @@
             <div class="cmd-preview-box" id="cmd-preview">正在读取本地设置…</div>
           </details>
 
-          <div class="readiness-strip" id="readiness-strip">正在检查准备情况…</div>
+          <div class="readiness-strip" id="readiness-strip">
+            <span id="readiness-message">正在检查准备情况…</span>
+            <button type="button" class="ghost-btn" id="readiness-action" hidden></button>
+          </div>
 
           <div class="launch-actions">
             <button type="button" class="launch-btn" id="btn-launch">
@@ -233,8 +239,8 @@
               <pre class="term-body" id="term-body" tabindex="0" aria-label="终端输出">[YunTrail] 工作台已就绪。
 </pre>
               <form class="term-form" id="term-form">
-                <input id="term-input" type="text" autocomplete="off" placeholder="运行中可在这里回复提示，平时也可输入命令…">
-                <button type="submit">发送 ↵</button>
+                <input id="term-input" type="text" autocomplete="off" placeholder="运行中可在这里回复提示；PowerShell 需在高级调试中开启…" disabled>
+                <button type="submit" id="term-submit" disabled>发送 ↵</button>
               </form>
             </aside>
           </div>
@@ -265,6 +271,7 @@
         </div>
 
         <div class="route-wall" id="route-wall"></div>
+        <p class="empty-hint" id="import-status" role="status" hidden></p>
 
         <div class="atelier-card" id="history-card">
           <div class="card-eyebrow">
@@ -438,6 +445,29 @@
       <section class="chamber" id="chamber-atelier" aria-label="运行环境">
         <div class="atelier-card">
           <div class="card-eyebrow">
+            <strong>工作台登录</strong>
+            <span>与学校账号分开</span>
+          </div>
+          <p class="empty-hint">此密码只用于本机工作台登录，与学校学号、Token 和学校登录密码无关。</p>
+          <div class="field-group" style="margin-bottom:12px;">
+            <label class="field-label" for="panel-current-password">当前工作台密码</label>
+            <input class="art-input" id="panel-current-password" type="password" autocomplete="current-password">
+          </div>
+          <div class="field-group" style="margin-bottom:12px;">
+            <label class="field-label" for="panel-new-password">新工作台密码</label>
+            <input class="art-input" id="panel-new-password" type="password" autocomplete="new-password">
+          </div>
+          <div class="field-group" style="margin-bottom:12px;">
+            <label class="field-label" for="panel-confirm-password">确认新密码</label>
+            <input class="art-input" id="panel-confirm-password" type="password" autocomplete="new-password">
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="icon-pill active" id="btn-panel-change-password">修改工作台密码</button>
+            <button type="button" class="icon-pill" id="btn-panel-logout">退出工作台</button>
+          </div>
+        </div>
+        <div class="atelier-card">
+          <div class="card-eyebrow">
             <strong>Python 运行环境</strong>
             <span>独立环境 · 不乱动系统</span>
           </div>
@@ -464,6 +494,7 @@
             <button type="button" class="icon-pill" id="btn-check-env">检查环境</button>
             <button type="button" class="icon-pill active" id="btn-install-core">安装核心依赖</button>
             <button type="button" class="icon-pill" id="btn-install-photo">安装照片组件</button>
+            <button type="button" class="icon-pill danger" id="btn-cancel-install" hidden>取消安装</button>
             <button type="button" class="icon-pill danger" id="btn-shutdown" title="彻底退出后台程序">安全退出程序</button>
           </div>
         </div>
@@ -475,6 +506,43 @@
           </div>
           <div id="dep-list"></div>
         </div>
+
+        <details class="atelier-card" id="local-data-panel">
+          <summary>本机资料</summary>
+          <p id="local-data-summary" class="empty-hint" role="status"></p>
+          <dl id="local-data-categories"></dl>
+
+          <div class="field-group">
+            <strong>备份与恢复</strong>
+            <p class="empty-hint">工作台密码、运行环境和日志不会打包。凭证和照片默认不带。</p>
+            <label class="control-row"><input type="checkbox" id="backup-credentials">包含云运动凭证</label>
+            <label class="control-row"><input type="checkbox" id="backup-media">包含照片</label>
+            <div class="control-row local-data-actions">
+              <a class="icon-pill" id="btn-backup-download" href="/api/data/backup">下载备份</a>
+              <label class="field-label" for="backup-file">选择要恢复的 ZIP</label>
+              <input class="art-input" type="file" id="backup-file" accept=".zip,application/zip">
+              <button type="button" class="icon-pill" id="btn-backup-restore" disabled>恢复资料</button>
+            </div>
+          </div>
+
+          <fieldset class="local-data-cleanup">
+            <legend>清理旧资料</legend>
+            <label class="control-row"><input type="checkbox" value="old_plans">非当前路线快照</label>
+            <label class="control-row"><input type="checkbox" value="runs">历史运行日志与快照</label>
+            <label class="control-row"><input type="checkbox" value="config_backups">旧配置备份</label>
+            <button type="button" class="icon-pill danger" id="btn-data-cleanup" disabled>清理选中项</button>
+          </fieldset>
+        </details>
+
+        <details class="atelier-card" id="advanced-debug">
+          <summary>高级调试</summary>
+          <p class="empty-hint">PowerShell 默认关闭。只有本机排障时才需手动启用；启用后命令会以当前 Windows 用户权限运行。</p>
+          <div class="control-row">
+            <span id="terminal-enable-status" role="status">PowerShell 未启用</span>
+            <button type="button" class="icon-pill" id="btn-enable-terminal">启用 PowerShell</button>
+            <button type="button" class="icon-pill" id="btn-download-diagnostics">下载诊断 JSON</button>
+          </div>
+        </details>
       </section>
     </main>
   </div>
@@ -574,9 +642,10 @@
     </form>
   </dialog>
 
-  <script>window.LAUNCHER_KEY="__LAUNCHER_KEY__";</script>
   <script src="/capture.js"></script>
   <script src="/assets/leaflet/leaflet.js"></script>
+  <script src="/ui/run_view.js"></script>
+  <script src="/ui/history_view.js"></script>
   <script src="/ui/atelier.js"></script>
 </body>
 </html>

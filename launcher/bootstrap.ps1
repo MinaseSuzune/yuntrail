@@ -8,6 +8,55 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+$manifestPath = Join-Path $PSScriptRoot 'runtime.json'
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Pinned runtime manifest missing: $manifestPath" }
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($manifest.schema_version -ne 1) { throw 'Unsupported pinned runtime manifest schema.' }
+$script:runtime = $manifest.runtime
+if (-not $script:runtime.installer_url -or -not $script:runtime.installer_sha256 -or -not $script:runtime.authenticode_signer_subject_contains) { throw 'Pinned runtime manifest is incomplete.' }
+foreach ($versionText in @([string]$script:runtime.minimum_compatible_version, [string]$script:runtime.maximum_compatible_version_exclusive, [string]$script:runtime.python_version)) {
+    if ($versionText -notmatch '^\d+\.\d+\.\d+$') { throw 'Pinned runtime manifest versions must use three numeric components.' }
+}
+try {
+    $script:minimumRuntimeVersion = [version]([string]$script:runtime.minimum_compatible_version)
+    $script:maximumRuntimeVersion = [version]([string]$script:runtime.maximum_compatible_version_exclusive)
+    $script:pinnedRuntimeVersion = [version]([string]$script:runtime.python_version)
+} catch { throw 'Pinned runtime manifest has invalid Python compatibility versions.' }
+if ($script:minimumRuntimeVersion -ge $script:maximumRuntimeVersion -or
+    $script:pinnedRuntimeVersion -lt $script:minimumRuntimeVersion -or
+    $script:pinnedRuntimeVersion -ge $script:maximumRuntimeVersion -or
+    $script:minimumRuntimeVersion.Major -ne $script:maximumRuntimeVersion.Major) {
+    throw 'Pinned runtime manifest has inconsistent Python compatibility versions.'
+}
+$stdlibImportsValue = $script:runtime.required_stdlib_imports
+if ($null -eq $stdlibImportsValue -or $stdlibImportsValue -isnot [System.Array] -or $stdlibImportsValue.Count -eq 0) { throw 'Pinned runtime manifest has no required standard-library imports.' }
+$script:requiredStdlibImports = @($stdlibImportsValue)
+foreach ($moduleName in $script:requiredStdlibImports) {
+    if ($moduleName -isnot [string] -or [string]::IsNullOrWhiteSpace($moduleName) -or $moduleName -notmatch '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$') {
+        throw 'Pinned runtime manifest contains an invalid standard-library import name.'
+    }
+}
+$script:minimumRuntimeVersionText = [string]$script:runtime.minimum_compatible_version
+$script:maximumRuntimeVersionText = [string]$script:runtime.maximum_compatible_version_exclusive
+$script:pinnedRuntimeVersionText = [string]$script:runtime.python_version
+$script:runtimeRangeLabel = "Python $($script:minimumRuntimeVersionText)–<$($script:maximumRuntimeVersionText)"
+$script:stdlibImportLabel = $script:requiredStdlibImports -join ', '
+$script:pythonLauncherVersions = @()
+for ($minor = $script:maximumRuntimeVersion.Minor; $minor -ge $script:minimumRuntimeVersion.Minor; $minor--) {
+    $seriesVersion = [version]::Parse("$($script:minimumRuntimeVersion.Major).$minor.0")
+    if ($seriesVersion -ge $script:minimumRuntimeVersion -and $seriesVersion -lt $script:maximumRuntimeVersion) {
+        $script:pythonLauncherVersions += "$($script:minimumRuntimeVersion.Major).$minor"
+    }
+}
+if ($script:pythonLauncherVersions.Count -eq 0) { throw 'Pinned runtime manifest has no Python Launcher versions in its compatibility range.' }
+$importsJson = ConvertTo-Json -InputObject $script:requiredStdlibImports -Compress
+$pythonImportsLiteral = ConvertTo-Json -InputObject $importsJson -Compress
+$script:probeCode = 'import importlib,json,sys; [importlib.import_module(name) for name in json.loads(' + $pythonImportsLiteral + ')]; print(json.dumps({"imports_ok":True,"version":"%d.%d.%d"%sys.version_info[:3],"executable":sys.executable}))'
+
+function Get-ProbeJson([bool]$ImportsOk, [string]$Version, [string]$Executable) {
+    return (ConvertTo-Json -Compress @{ imports_ok=$ImportsOk; version=$Version; executable=$Executable })
+}
+
 function Quote-WinArg([string]$Value) {
     if ($null -eq $Value) { return '""' }
     $sb = New-Object System.Text.StringBuilder
@@ -35,7 +84,7 @@ function Convert-ProbeJson([string]$Json) {
     try { $o = ConvertFrom-Json -InputObject $Json } catch { return $null }
     if ($o.imports_ok -ne $true -or [string]::IsNullOrWhiteSpace([string]$o.version) -or [string]::IsNullOrWhiteSpace([string]$o.executable)) { return $null }
     try { $v = [version]([string]$o.version) } catch { return $null }
-    if ($v -lt [version]'3.10.0' -or $v -ge [version]'3.14.0') { return $null }
+    if ($v -lt $script:minimumRuntimeVersion -or $v -ge $script:maximumRuntimeVersion) { return $null }
     return [pscustomobject]@{ Version = $v; Executable = [string]$o.executable }
 }
 function Test-HashText([string]$Actual, [string]$Expected) {
@@ -44,16 +93,25 @@ function Test-HashText([string]$Actual, [string]$Expected) {
 }
 function Invoke-SelfTest {
     $samples = $ProbeJson
-    if (-not $samples -or $samples.Count -eq 0) {
+    $hasCustomSamples = $samples -and $samples.Count -gt 0
+    if (-not $hasCustomSamples) {
         $samples = @(
-            '{"imports_ok":true,"version":"3.9.19","executable":"C:\\Fake\\old.exe"}',
-            '{"imports_ok":true,"version":"3.13.17","executable":"C:\\Fake Runtime\\python.exe"}',
-            '{"imports_ok":true,"version":"3.14.0","executable":"C:\\Fake\\new.exe"}',
-            '{"imports_ok":false,"version":"3.13.17","executable":"C:\\Fake\\no-tk.exe"}'
+            (Get-ProbeJson $true $script:minimumRuntimeVersionText 'C:\Fake\minimum.exe'),
+            (Get-ProbeJson $true $script:maximumRuntimeVersionText 'C:\Fake\new.exe'),
+            (Get-ProbeJson $false $script:pinnedRuntimeVersionText 'C:\Fake\no-imports.exe')
         )
+        if ($script:pinnedRuntimeVersion -ne $script:minimumRuntimeVersion) {
+            $samples += Get-ProbeJson $true $script:pinnedRuntimeVersionText 'C:\Fake Runtime\python.exe'
+        }
+        $expectedCount = if ($script:pinnedRuntimeVersion -eq $script:minimumRuntimeVersion) { 1 } else { 2 }
+    } else {
+        $expectedCount = 1
     }
     $accepted = @($samples | ForEach-Object { Convert-ProbeJson $_ } | Where-Object { $null -ne $_ })
-    if ($accepted.Count -ne 1 -or $accepted[0].Version -ne [version]'3.13.17' -or $accepted[0].Executable -notlike '*python.exe') { throw 'Probe/version self-test failed.' }
+    if ($accepted.Count -ne $expectedCount -or -not ($accepted | Where-Object { $_.Version -eq $script:pinnedRuntimeVersion -and $_.Executable -like '*python.exe' })) { throw 'Probe/version self-test failed.' }
+    if (-not $hasCustomSamples -and -not ($accepted | Where-Object { $_.Version -eq $script:minimumRuntimeVersion })) { throw 'Minimum-version self-test failed.' }
+    if (Convert-ProbeJson (Get-ProbeJson $true $script:maximumRuntimeVersionText 'C:\Fake\new.exe')) { throw 'Exclusive maximum-version self-test failed.' }
+    if (Convert-ProbeJson (Get-ProbeJson $false $script:pinnedRuntimeVersionText 'C:\Fake\no-imports.exe')) { throw 'Required-import self-test failed.' }
     $quoted = Quote-WinArg 'C:\Program Files\YunTrail\python.exe'
     if ($quoted -ne '"C:\Program Files\YunTrail\python.exe"') { throw "Argument quoting self-test failed: $quoted" }
     $bytes = [Text.Encoding]::UTF8.GetBytes($TestPayload)
@@ -64,11 +122,7 @@ function Invoke-SelfTest {
 }
 if ($SelfTest) { Invoke-SelfTest; exit 0 }
 
-$manifestPath = Join-Path $PSScriptRoot 'runtime.json'
-if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Pinned runtime manifest missing: $manifestPath" }
-$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$runtime = $manifest.runtime
-if (-not $runtime.installer_url -or -not $runtime.installer_sha256 -or -not $runtime.authenticode_signer_subject_contains) { throw 'Pinned runtime manifest is incomplete.' }
+$runtime = $script:runtime
 if (-not $Root) { $Root = Join-Path $PSScriptRoot '..' }
 $Root = [IO.Path]::GetFullPath($Root)
 if (-not (Test-Path -LiteralPath (Join-Path $Root 'launcher\start.py'))) {
@@ -79,7 +133,6 @@ $Root = [IO.Path]::GetFullPath($Root)
 $scriptPath = Join-Path $Root 'launcher\start.py'
 
 function Test-ProbeRecord([string]$Json) { return (Convert-ProbeJson $Json) }
-$probeCode = 'import json,sys,tkinter,venv,ssl; print(json.dumps({"imports_ok":True,"version":"%d.%d.%d"%sys.version_info[:3],"executable":sys.executable}))'
 function Invoke-PythonProbe([string]$Launcher, [string[]]$Prefix = @()) {
     try {
         $args = @(); $args += $Prefix; $args += @('-I','-c',$script:probeCode)
@@ -135,7 +188,7 @@ function Get-PythonCandidates {
     )
     foreach ($p in $direct) { if (Test-Path -LiteralPath $p -PathType Leaf) { $items.Add([pscustomobject]@{ Launcher=$p; Prefix=@() }) } }
     $py = Get-Command 'py.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($py) { foreach ($v in @('3.13','3.12','3.11','3.10')) { $items.Add([pscustomobject]@{ Launcher=$py.Source; Prefix=@("-$v") }) } }
+    if ($py) { foreach ($v in $script:pythonLauncherVersions) { $items.Add([pscustomobject]@{ Launcher=$py.Source; Prefix=@("-$v") }) } }
     foreach ($cmd in @('python.exe','python3.exe')) {
         $found = Get-Command $cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($found) { $items.Add([pscustomobject]@{ Launcher=$found.Source; Prefix=@() }) }
@@ -163,11 +216,12 @@ function Test-Installer([string]$Path) {
 }
 function Start-App([string]$Python) {
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "Application entry point missing: $scriptPath" }
-    Start-Process -FilePath $Python -ArgumentList (Quote-WinArg $scriptPath) -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
+    & $Python -u $scriptPath | Out-Host
+    return $LASTEXITCODE
 }
 
 $found = Find-CompatiblePython
-if ($found) { Start-App $found.Executable; exit 0 }
+if ($found) { $exitCode = Start-App $found.Executable; exit $exitCode }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -185,7 +239,7 @@ function BootText([string]$Key,[string]$Fallback) {
 $form = New-Object Windows.Forms.Form
 $form.Text = BootText 'setup_title' 'Python Runtime Setup'
 $form.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9); $form.StartPosition = 'CenterScreen'; $form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false; $form.MinimizeBox = $false; $form.ClientSize = New-Object Drawing.Size(640,290)
-$label = New-Object Windows.Forms.Label; $label.Location = New-Object Drawing.Point(18,16); $label.Size = New-Object Drawing.Size(604,72); $label.Text = BootText 'setup_intro' 'No compatible Python 3.10–3.13 runtime was found. Choose an existing Python or install the pinned x64 runtime.'
+$label = New-Object Windows.Forms.Label; $label.Location = New-Object Drawing.Point(18,16); $label.Size = New-Object Drawing.Size(604,72); $label.Text = BootText 'setup_intro' "No compatible $($script:runtimeRangeLabel) runtime was found. Choose an existing Python or install the pinned x64 runtime."
 $script:canDownload = $true
 try { if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') { $script:canDownload = $false; $label.Text += "`r`n" + (BootText 'unsupported_system' 'The automatic runtime is x64 only; on ARM64, select a compatible existing x64 Python.') } } catch { }
 $form.Controls.Add($label)
@@ -197,7 +251,7 @@ $closeButton = New-Object Windows.Forms.Button; $closeButton.Location = New-Obje
 $script:form=$form; $script:status=$status; $script:progress=$progress; $script:downloadButton=$downloadButton; $script:selectButton=$selectButton; $script:closeButton=$closeButton; $script:copy=$copy
 $downloadButton.Enabled=$script:canDownload
 $script:downloadFailure=$null
-$script:busy=$false; $script:installProc=$null; $script:client=$null; $script:tempDownload=$null; $script:closeAfterCancel=$false; $script:allowClose=$false; $script:downloadStarted=$null
+$script:busy=$false; $script:installProc=$null; $script:client=$null; $script:tempDownload=$null; $script:closeAfterCancel=$false; $script:allowClose=$false; $script:downloadStarted=$null; $script:launchPython=$null
 $timer = New-Object Windows.Forms.Timer; $timer.Interval = 300
 $downloads = Join-Path $Root '.launcher\downloads'; $installerPath = Join-Path $downloads ([string]$runtime.installer_file); $target = Join-Path $Root '.launcher\python'
 function Set-Idle([string]$Message) { $script:status.Text=$Message; $script:progress.Visible=$false; $script:progress.Style='Blocks'; $script:downloadButton.Enabled=$script:canDownload; $script:downloadButton.Text=BootText 'download_retry' 'Retry'; $script:selectButton.Enabled=$true; $script:closeButton.Enabled=$true; $script:busy=$false }
@@ -258,8 +312,8 @@ $selectButton.Add_Click({
     if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) {
         Set-Busy (BootText 'verifying' 'Checking Python version and required standard-library modules...') $true
         $r=Invoke-PythonProbe -Launcher $dialog.FileName
-        if ($r) { try { Start-App $r.Executable; $script:allowClose=$true; $form.Close() } catch { Set-Idle (BootText 'invalid_python' 'The selected Python passed validation, but the application could not start.') } }
-        else { Set-Idle (BootText 'invalid_python' 'Selected file must be Python 3.10–3.13 with tkinter, venv, and ssl.') }
+        if ($r) { $script:launchPython=$r.Executable; $script:allowClose=$true; $form.Close() }
+        else { Set-Idle "所选程序需要 $($script:runtimeRangeLabel)，并包含标准库模块：$($script:stdlibImportLabel)。请重新选择 python.exe。" }
     }
 })
 $closeButton.Add_Click({ $form.Close() })
@@ -269,8 +323,8 @@ $timer.Add_Tick({
         $timer.Stop(); $code=$script:installProc.ExitCode; $script:installProc.Dispose(); $script:installProc=$null
         if ($code -eq 0 -or $code -eq 3010) {
             $installed=Invoke-PythonProbe -Launcher (Join-Path $target 'python.exe')
-            if ($installed) { try { $script:status.Text=BootText 'source_hint' 'Starting the application...'; Start-App $installed.Executable; $script:allowClose=$true; $form.Close() } catch { Set-Idle (BootFailure $_.Exception.Message) } }
-            else { Set-Idle (BootText 'invalid_python' 'Installed Python did not pass the required compatibility check. Retry or select Python.') }
+            if ($installed) { $script:launchPython=$installed.Executable; $script:allowClose=$true; $form.Close() }
+            else { Set-Idle "已安装的 Python 不符合 $($script:runtimeRangeLabel)，或缺少标准库模块：$($script:stdlibImportLabel)。请重试或选择已有 Python。" }
         } else { Set-Idle (BootFailure "Python installer exit code: $code") }
     }
 })
@@ -280,3 +334,7 @@ $form.Add_FormClosing({ param($sender,$e)
     if ($script:installProc) { $e.Cancel=$true; $script:status.Text=BootText 'installing' 'Installing Python...' }
 })
 [void]$form.ShowDialog(); $timer.Stop(); $timer.Dispose()
+if ($script:launchPython) {
+    $exitCode = Start-App $script:launchPython
+    exit $exitCode
+}

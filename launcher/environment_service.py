@@ -24,6 +24,10 @@ class EnvironmentError(ValueError):
     """A safe, user-presentable environment error."""
 
 
+class _InstallCancelled(Exception):
+    """Stop an installation without presenting cancellation as a failure."""
+
+
 MIRRORS = {
     'tuna': {'id': 'tuna', 'label': '清华大学镜像', 'url': 'https://pypi.tuna.tsinghua.edu.cn/simple'},
     'aliyun': {'id': 'aliyun', 'label': '阿里云镜像', 'url': 'https://mirrors.aliyun.com/pypi/simple/'},
@@ -151,7 +155,31 @@ import json
 import sys
 
 request = json.loads(sys.argv[1])
-result = {'executable': sys.executable, 'python_version': sys.version.split()[0], 'packages': {}}
+runtime = request['runtime']
+actual_version = '.'.join(str(part) for part in sys.version_info[:3])
+version_tuple = tuple(sys.version_info[:3])
+minimum_version = tuple(int(part) for part in runtime['minimum_compatible_version'].split('.'))
+maximum_version = tuple(int(part) for part in runtime['maximum_compatible_version_exclusive'].split('.'))
+version_compatible = minimum_version <= version_tuple < maximum_version
+missing_stdlib_imports = []
+for module_name in runtime['required_stdlib_imports']:
+    try:
+        importlib.import_module(module_name)
+    except Exception:
+        missing_stdlib_imports.append(module_name)
+runtime_issues = []
+if not version_compatible:
+    runtime_issues.append('Python ' + actual_version + ' is outside the supported version range')
+if missing_stdlib_imports:
+    runtime_issues.append('Missing standard-library imports: ' + ', '.join(missing_stdlib_imports))
+result = {'executable': sys.executable, 'python_version': actual_version, 'packages': {},
+          'runtime': {'compatible': version_compatible and not missing_stdlib_imports,
+                      'version_compatible': version_compatible,
+                      'minimum_compatible_version': runtime['minimum_compatible_version'],
+                      'maximum_compatible_version_exclusive': runtime['maximum_compatible_version_exclusive'],
+                      'required_stdlib_imports': runtime['required_stdlib_imports'],
+                      'missing_stdlib_imports': missing_stdlib_imports,
+                      'issues': runtime_issues}}
 
 def _metadata_version(distribution):
     try:
@@ -282,6 +310,8 @@ class EnvironmentService:
         self._lock = threading.RLock()
         self._install = self._empty_install()
         self._thread: threading.Thread | None = None
+        self._install_cancel = threading.Event()
+        self._install_process: subprocess.Popen | None = None
         self._check_cache: dict[str, tuple[float, dict]] = {}
         self._check_events: dict[str, threading.Event] = {}
         self._check_errors: dict[str, str] = {}
@@ -291,7 +321,8 @@ class EnvironmentService:
         return {'running': False, 'install_id': None, 'group': None, 'phase': 'idle', 'message': '',
                 'last_output': '', 'logs': [], 'returncode': None, 'started_at': None,
                 'finished_at': None, 'error': None, 'required_ready': None, 'photo_ready': None,
-                'photo_missing': [], 'verification': None}
+                'photo_missing': [], 'verification': None, 'cancellable': False,
+                'cancel_requested': False}
 
     def _requirement_rows(self) -> tuple[dict[str, dict], list[dict]]:
         if not self.requirements_file.is_file():
@@ -323,6 +354,40 @@ class EnvironmentService:
         if missing:
             raise EnvironmentError('requirements.txt 缺少必要依赖：' + ', '.join(missing))
         return parsed, rows
+
+    def _runtime_requirements(self) -> dict:
+        manifest_path = self.app / 'runtime.json'
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            raise EnvironmentError('无法读取 launcher/runtime.json 运行时清单。') from None
+        if not isinstance(manifest, dict) or type(manifest.get('schema_version')) is not int or manifest['schema_version'] != 1:
+            raise EnvironmentError('launcher/runtime.json 的清单版本不受支持。')
+        runtime = manifest.get('runtime')
+        if not isinstance(runtime, dict):
+            raise EnvironmentError('launcher/runtime.json 缺少 runtime 配置。')
+        version_pattern = re.compile(r'^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$')
+        version_fields = ('minimum_compatible_version', 'maximum_compatible_version_exclusive', 'python_version')
+        versions = {key: runtime.get(key) for key in version_fields}
+        if any(not isinstance(value, str) or not version_pattern.fullmatch(value)
+               for value in versions.values()):
+            raise EnvironmentError('launcher/runtime.json 的 Python 版本格式无效。')
+        minimum = tuple(int(part) for part in versions['minimum_compatible_version'].split('.'))
+        maximum = tuple(int(part) for part in versions['maximum_compatible_version_exclusive'].split('.'))
+        pinned = tuple(int(part) for part in versions['python_version'].split('.'))
+        if not minimum < maximum or not minimum <= pinned < maximum:
+            raise EnvironmentError('launcher/runtime.json 的 Python 兼容版本范围无效。')
+        imports = runtime.get('required_stdlib_imports')
+        import_pattern = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$')
+        if (not isinstance(imports, list) or not imports
+                or any(not isinstance(name, str) or not import_pattern.fullmatch(name) for name in imports)
+                or len(set(imports)) != len(imports)):
+            raise EnvironmentError('launcher/runtime.json 的标准库导入清单无效。')
+        return {
+            'minimum_compatible_version': versions['minimum_compatible_version'],
+            'maximum_compatible_version_exclusive': versions['maximum_compatible_version_exclusive'],
+            'required_stdlib_imports': imports,
+        }
 
     def _resolve_interpreter(self, interpreter: str | os.PathLike[str] | None) -> Path:
         text = str(interpreter or default_interpreter()).strip()
@@ -363,18 +428,25 @@ class EnvironmentService:
         specs.append({'name': 'photo-pair (environment)', 'mode': 'photo_pair'})
         return specs
 
-    def _run_probe(self, executable: Path, code: str, request: dict, isolated: bool = False) -> dict:
+    def _run_probe(self, executable: Path, code: str, request: dict, isolated: bool = False,
+                   install_id: str | None = None) -> dict:
         flags = ['-B'] + (['-I'] if isolated else [])
-        completed = subprocess.run(
-            [str(executable), *flags, '-c', code, json.dumps(request, ensure_ascii=False)],
-            cwd=str(self.project), capture_output=True, encoding='utf-8', errors='replace', timeout=60,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-        if completed.returncode:
-            detail = (completed.stderr or completed.stdout or '').strip()[-600:]
+        command = [str(executable), *flags, '-c', code, json.dumps(request, ensure_ascii=False)]
+        if install_id:
+            returncode, stdout, stderr = self._run_install_process(
+                install_id, command, timeout=60, cwd=str(self.project), record_output=False,
+                merge_stderr=False)
+        else:
+            completed = subprocess.run(
+                command, cwd=str(self.project), capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+        if returncode:
+            detail = (stderr or stdout or '').strip()[-600:]
             raise EnvironmentError('无法读取 Python 环境状态。' + (('\n' + detail) if detail else ''))
         try:
-            return json.loads(completed.stdout)
+            return json.loads(stdout)
         except (ValueError, TypeError):
             raise EnvironmentError('Python 环境检查没有返回有效结果。') from None
 
@@ -468,8 +540,16 @@ class EnvironmentService:
         if not pair_ready:
             photo_missing.extend(['opencv-python-headless', 'numpy'])
         photo_ready = not photo_missing
-        missing_required = [package['id'] for package in packages
+        missing_packages = [package['id'] for package in packages
                             if package['required'] and not package['installed']]
+        runtime_status = result.get('runtime', {})
+        runtime_compatible = bool(runtime_status.get('version_compatible'))
+        missing_stdlib_imports = list(runtime_status.get('missing_stdlib_imports', []))
+        runtime_ready = bool(runtime_status.get('compatible'))
+        runtime_issues = list(runtime_status.get('issues', []))
+        if not runtime_ready and not runtime_issues:
+            runtime_issues.append('Python runtime did not pass compatibility checks')
+        missing_required = [*missing_packages, *runtime_issues]
         required_ready = not missing_required
         photo_sources = ({'cv2': photo_source, 'numpy': photo_source} if pair_ready
                          else {'cv2': None, 'numpy': None})
@@ -477,6 +557,11 @@ class EnvironmentService:
             'ok': required_ready,
             'interpreter': str(executable),
             'python_version': result.get('python_version'),
+            'runtime_ready': runtime_ready,
+            'runtime_compatible': runtime_compatible,
+            'required_stdlib_imports': list(runtime_status.get('required_stdlib_imports', [])),
+            'missing_stdlib_imports': missing_stdlib_imports,
+            'runtime_issues': runtime_issues,
             'checked_at': _utc_now(),
             'required_ready': required_ready,
             'photo_ready': photo_ready,
@@ -491,9 +576,11 @@ class EnvironmentService:
             'install': self.install_status(),
         }
 
-    def check(self, interpreter: str | os.PathLike[str] | None = None, force: bool = False) -> dict:
+    def check(self, interpreter: str | os.PathLike[str] | None = None, force: bool = False,
+              _install_id: str | None = None) -> dict:
         '''Inspect one Python environment without changing it; cache briefly for UI polling.'''
         requirements, requirement_rows = self._requirement_rows()
+        runtime_requirements = self._runtime_requirements()
         try:
             executable = self._resolve_interpreter(interpreter)
         except OSError as exc:
@@ -515,8 +602,12 @@ class EnvironmentService:
                 self._check_events[key] = event
                 self._check_errors.pop(key, None)
         if wait_for:
-            if not event.wait(65):
-                raise EnvironmentError('另一个环境检查仍在运行，请稍后重试。')
+            deadline = time.monotonic() + 65
+            while not event.wait(.2):
+                if _install_id:
+                    self._raise_if_cancelled(_install_id)
+                if time.monotonic() >= deadline:
+                    raise EnvironmentError('另一个环境检查仍在运行，请稍后重试。')
             with self._lock:
                 cached = self._check_cache.get(key)
                 if cached:
@@ -528,10 +619,11 @@ class EnvironmentService:
         status = None
         failure = None
         try:
-            request = {'packages': self._probe_specs(requirements)}
-            result = self._run_probe(executable, _PROBE_CODE, request)
+            request = {'packages': self._probe_specs(requirements), 'runtime': runtime_requirements}
+            result = self._run_probe(executable, _PROBE_CODE, request, install_id=_install_id)
             vendor_result = self._run_probe(executable, _VENDOR_PROBE_CODE,
-                                            {'vendor': str(self.vendor.resolve())}, isolated=True)
+                                            {'vendor': str(self.vendor.resolve())}, isolated=True,
+                                            install_id=_install_id)
             status = self._build_status(executable, result, vendor_result,
                                         requirement_rows, requirements)
         except subprocess.TimeoutExpired:
@@ -589,6 +681,117 @@ class EnvironmentService:
                 self._install['logs'] = logs[-100:]
             self._install.update(changes)
 
+    def _raise_if_cancelled(self, install_id: str) -> None:
+        with self._lock:
+            cancelled = (self._install.get('install_id') != install_id
+                         or self._install_cancel.is_set())
+        if cancelled:
+            raise _InstallCancelled()
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+    def _run_install_process(self, install_id: str, command: list[str], timeout: int,
+                             *, cwd: str | None = None, env: dict | None = None,
+                             record_output: bool = True,
+                             merge_stderr: bool = True) -> tuple[int, str, str]:
+        self._raise_if_cancelled(install_id)
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace', bufsize=1,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        with self._lock:
+            stale = self._install.get('install_id') != install_id
+            if not stale:
+                self._install_process = process
+            cancelled = stale or self._install_cancel.is_set()
+        if cancelled:
+            self._terminate_process(process)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            raise _InstallCancelled()
+
+        output_lines: list[str] = []
+        error_lines: list[str] = []
+        output_lock = threading.Lock()
+
+        def collect_stream(stream, lines: list[str], log_output: bool = False) -> None:
+            try:
+                for line in stream:
+                    message = line.rstrip()
+                    if not message:
+                        continue
+                    with output_lock:
+                        lines.append(message)
+                        del lines[:-100]
+                    if log_output and record_output:
+                        self._set_install(last_output=message[-240:])
+            except (OSError, ValueError):
+                pass
+
+        readers = [threading.Thread(target=collect_stream, args=(process.stdout, output_lines, True),
+                                    name='environment-output', daemon=True)]
+        if process.stderr is not None:
+            readers.append(threading.Thread(target=collect_stream, args=(process.stderr, error_lines),
+                                            name='environment-error-output', daemon=True))
+        for reader in readers:
+            reader.start()
+        deadline = time.monotonic() + timeout
+        try:
+            while process.poll() is None:
+                self._raise_if_cancelled(install_id)
+                if time.monotonic() >= deadline:
+                    self._terminate_process(process)
+                    raise EnvironmentError('依赖安装超过时限，已停止。')
+                self._install_cancel.wait(.2)
+            for reader in readers:
+                reader.join(timeout=3)
+            self._raise_if_cancelled(install_id)
+            with output_lock:
+                output = chr(10).join(output_lines)
+                errors = chr(10).join(error_lines)
+            return int(process.returncode or 0), output, errors
+        finally:
+            if process.poll() is None:
+                self._terminate_process(process)
+            for reader in readers:
+                reader.join(timeout=1)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            with self._lock:
+                if self._install_process is process:
+                    self._install_process = None
+
+    def cancel_install(self, install_id: str | None = None) -> dict:
+        process = None
+        accepted = False
+        with self._lock:
+            current_id = self._install.get('install_id')
+            if (self._install.get('running') and self._install.get('cancellable')
+                    and (install_id is None or install_id == current_id)):
+                self._install_cancel.set()
+                self._install.update(cancel_requested=True, cancellable=False,
+                                     message='正在停止依赖安装…')
+                process = self._install_process
+                accepted = True
+        if process is not None:
+            self._terminate_process(process)
+        return {'accepted': accepted, 'install': self.install_status()}
+
     def start_install(self, source: str = 'tuna', interpreter: str | None = None,
                       on_complete=None, group: str = 'core') -> dict:
         """Install one fixed dependency group into the copy-local runtime venv."""
@@ -601,11 +804,14 @@ class EnvironmentService:
         with self._lock:
             if self._install.get('running'):
                 raise EnvironmentError('依赖安装已经在进行中。')
+            self._install_cancel = threading.Event()
+            self._install_process = None
             self._install = {
                 'running': True, 'install_id': uuid.uuid4().hex, 'group': group, 'phase': 'checking',
                 'message': '正在检查当前 Python 环境', 'last_output': '', 'logs': [], 'returncode': None,
                 'started_at': _utc_now(), 'finished_at': None, 'error': None,
                 'required_ready': None, 'photo_ready': None, 'photo_missing': [], 'verification': None,
+                'cancellable': True, 'cancel_requested': False,
             }
             install_id = self._install['install_id']
             self._thread = threading.Thread(
@@ -657,13 +863,21 @@ class EnvironmentService:
     def _install_worker(self, install_id: str, base: Path, source: str,
                         group: str, on_complete) -> None:
         success = False
+        cancelled = False
         installed_interpreter = None
         error = None
         returncode = 1
         already_ready = False
         verification = None
+        staging_venv = None
         try:
-            current = self.check(str(base), force=True)
+            self._raise_if_cancelled(install_id)
+            current = self.check(str(base), force=True, _install_id=install_id)
+            self._raise_if_cancelled(install_id)
+            if not current.get('runtime_ready'):
+                raise EnvironmentError('所选 Python 不符合运行时要求。' +
+                                       (('\n' + '；'.join(current.get('runtime_issues', [])))
+                                        if current.get('runtime_issues') else ''))
             group_ready = current['required_ready'] and (group == 'core' or current['photo_ready'])
             if group_ready:
                 success = True
@@ -676,7 +890,12 @@ class EnvironmentService:
             target = self._runtime_interpreter()
             if target.is_file():
                 self._set_install(phase='checking', message='正在检查当前 Python 环境')
-                target_status = self.check(str(target), force=True)
+                target_status = self.check(str(target), force=True, _install_id=install_id)
+                self._raise_if_cancelled(install_id)
+                if not target_status.get('runtime_ready'):
+                    raise EnvironmentError('已有隔离环境不符合运行时要求。' +
+                                           (('\n' + '；'.join(target_status.get('runtime_issues', [])))
+                                            if target_status.get('runtime_issues') else ''))
                 target_group_ready = target_status['required_ready'] and (group == 'core' or target_status['photo_ready'])
                 if target_group_ready:
                     success = True
@@ -690,18 +909,31 @@ class EnvironmentService:
                     # run venv over it or remove it as a repair strategy.
                     raise EnvironmentError('隔离环境创建后没有找到 Python 解释器。')
                 self.data.mkdir(parents=True, exist_ok=True)
+                staging_venv = self.data / ('.runtime-venv-' + install_id + '.tmp')
+                if staging_venv.exists():
+                    raise EnvironmentError('隔离环境暂存目录已存在。')
                 self._set_install(phase='creating-venv', message='正在创建副本内的隔离 Python 环境')
-                creation = subprocess.run(
-                    [str(base), '-m', 'venv', str(self.runtime_venv)],
-                    capture_output=True, encoding='utf-8', errors='replace', timeout=300,
-                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                )
-                if creation.returncode:
-                    detail = (creation.stderr or creation.stdout or '').strip()[-900:]
+                creation_code, creation_output, _ = self._run_install_process(
+                    install_id, [str(base), '-m', 'venv', str(staging_venv)],
+                    timeout=300, cwd=str(self.root))
+                if creation_code:
+                    detail = creation_output.strip()[-900:]
                     raise EnvironmentError('创建隔离环境失败。' + ((chr(10) + detail) if detail else ''))
+                stage_python = (staging_venv / 'Scripts' / 'python.exe' if os.name == 'nt'
+                                else staging_venv / 'bin' / 'python')
+                if not stage_python.is_file():
+                    raise EnvironmentError('隔离环境创建后没有找到 Python 解释器。')
+                self._raise_if_cancelled(install_id)
+                staging_venv.rename(self.runtime_venv)
+                staging_venv = None
                 if not target.is_file():
                     raise EnvironmentError('隔离环境创建后没有找到 Python 解释器。')
-                target_status = self.check(str(target), force=True)
+                target_status = self.check(str(target), force=True, _install_id=install_id)
+                self._raise_if_cancelled(install_id)
+                if not target_status.get('runtime_ready'):
+                    raise EnvironmentError('新建隔离环境不符合运行时要求。' +
+                                           (('\n' + '；'.join(target_status.get('runtime_issues', [])))
+                                            if target_status.get('runtime_issues') else ''))
 
             package_args = self._install_args(target_status, group)
             if not package_args:
@@ -718,41 +950,14 @@ class EnvironmentService:
                    if not key.upper().startswith('PIP_') and key.upper() not in ('PYTHONPATH', 'PYTHONHOME')}
             env.update(PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK='1', PIP_NO_INPUT='1',
                        PYTHONUTF8='1', PYTHONUNBUFFERED='1')
-            process = subprocess.Popen(
-                command, cwd=str(self.root), env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
-                bufsize=1, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            output_queue: list[str] = []
-            queue_lock = threading.Lock()
-
-            def collect_output():
-                try:
-                    for line in process.stdout:
-                        with queue_lock:
-                            output_queue.append(line.rstrip())
-                            del output_queue[:-5]
-                        message = line.strip()
-                        if message:
-                            self._set_install(last_output=message[-240:])
-                except (OSError, ValueError):
-                    pass
-
-            reader = threading.Thread(target=collect_output, name='environment-output', daemon=True)
-            reader.start()
-            deadline = time.monotonic() + 3600
-            while process.poll() is None:
-                if time.monotonic() >= deadline:
-                    process.kill()
-                    raise EnvironmentError('依赖安装超过 60 分钟，已停止。')
-                time.sleep(0.2)
-            returncode = int(process.returncode or 0)
-            reader.join(timeout=3)
+            returncode, output, _ = self._run_install_process(
+                install_id, command, timeout=3600, cwd=str(self.root), env=env)
             if returncode:
-                with queue_lock:
-                    detail = chr(10).join(output_queue)[-900:]
+                detail = output[-900:]
                 raise EnvironmentError('pip 安装失败。' + ((chr(10) + detail) if detail else ''))
             self._set_install(phase='verifying', message='正在验证隔离环境中的依赖')
-            verification = self.check(str(target), force=True)
+            verification = self.check(str(target), force=True, _install_id=install_id)
+            self._raise_if_cancelled(install_id)
             if not verification['required_ready']:
                 raise EnvironmentError('安装后仍有必要依赖不可用：' + ', '.join(verification['missing_required']))
             if group == 'photo' and not verification['photo_ready']:
@@ -760,11 +965,33 @@ class EnvironmentService:
             success = True
             installed_interpreter = str(target.resolve())
             returncode = 0
+        except _InstallCancelled:
+            cancelled = True
         except (EnvironmentError, subprocess.TimeoutExpired, OSError) as exc:
             error = str(exc)[:1200]
         except Exception as exc:  # keep asynchronous failures presentable
             error = '依赖安装遇到内部错误：' + type(exc).__name__ + ': ' + str(exc)[:500]
         finally:
+            if staging_venv is not None:
+                try:
+                    data_root = self.data.resolve()
+                    if staging_venv.is_symlink():
+                        staging_venv.unlink()
+                    elif (hasattr(staging_venv, 'is_junction') and staging_venv.is_junction()):
+                        staging_venv.rmdir()
+                    elif staging_venv.exists() and staging_venv.resolve().parent == data_root:
+                        shutil.rmtree(staging_venv)
+                except OSError:
+                    pass
+            with self._lock:
+                if self._install.get('install_id') == install_id:
+                    cancelled = cancelled or self._install_cancel.is_set()
+                    self._install['cancellable'] = False
+            if cancelled:
+                success = False
+                installed_interpreter = None
+                error = '已取消依赖安装；当前 Python 选择保持不变，可重新尝试。'
+                returncode = None
             summary = None
             if verification is not None:
                 summary = {
@@ -781,10 +1008,11 @@ class EnvironmentService:
                     error = '隔离环境已创建，但无法保存新的 Python 选择：' + str(exc)[:500]
             final_message = ('当前 Python 已满足必要依赖，无需安装。' if success and already_ready else
                              '隔离环境已就绪' if success else (error or '依赖安装失败'))
-            self._set_install(running=False, phase='complete' if success else 'failed',
+            self._set_install(running=False, phase='cancelled' if cancelled else 'complete' if success else 'failed',
                               message=final_message, returncode=returncode,
-                              finished_at=_utc_now(), error=None if success else error,
+                              finished_at=_utc_now(), error=None if success or cancelled else error,
                               required_ready=summary['required_ready'] if summary else False,
                               photo_ready=summary['photo_ready'] if summary else False,
                               photo_missing=summary['photo_missing'] if summary else [],
-                              verification=summary)
+                              verification=summary, cancellable=False,
+                              cancel_requested=cancelled)

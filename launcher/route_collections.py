@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
+from urllib.parse import urlsplit
 
 
 _ROUTE_ID = re.compile(r"^[a-f0-9]{32}$")
@@ -32,30 +33,78 @@ def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _service_origin(value):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    candidate = value if "://" in value else "//" + value
+    try:
+        parsed = urlsplit(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return value.rstrip("/").lower()
+    if not host:
+        return value.rstrip("/").lower()
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return value.rstrip("/").lower()
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    if port not in (None, 80, 443):
+        host += ":" + str(port)
+    return host
+
+
 class RouteCollections:
     """Persist route favorites and undo metadata below the launcher's data root."""
 
     def __init__(self, data_root):
-        base = str((Path(data_root) / "route_collections").resolve())
+        base = os.path.abspath(os.path.expanduser(os.fspath(data_root)))
         # School/task identities deliberately use full hashes. Windows' legacy
         # 260-character limit must not make imports fail in a nested release.
         if os.name == "nt" and not base.startswith("\\\\?\\"):
             base = "\\\\?\\UNC\\" + base[2:] if base.startswith("\\\\") else "\\\\?\\" + base
-        self.root = Path(base)
+        self.root = Path(base).resolve() / "route_collections"
         self.lock = threading.RLock()
         self._summaries = OrderedDict()
+        self._migrated_scopes = set()
 
     @staticmethod
     def account_scope(config_text):
         parser = ConfigParser(interpolation=None)
         parser.read_string(config_text)
-        # Collections belong to the school/service deployment, not a login
-        # token or device session. Refreshing credentials therefore keeps the
-        # same task favorites available.
-        stable_keys = ("yun_host", "school_host", "school_id", "school_name", "platform", "app_edition")
         section = parser["Yun"] if parser.has_section("Yun") else {}
+        # Token refreshes, host paths, display names, and client versions do
+        # not move a school's deployment to a new favorite collection.
+        identity = {
+            "yun_origin": _service_origin(section.get("yun_host", "")),
+            "school_origin": _service_origin(section.get("school_host", "")),
+            "school_id": str(section.get("school_id", "")).strip(),
+        }
+        return hashlib.sha256(_canonical(identity)).hexdigest()
+
+    @staticmethod
+    def legacy_account_scope(config_text):
+        parser = ConfigParser(interpolation=None)
+        parser.read_string(config_text)
+        section = parser["Yun"] if parser.has_section("Yun") else {}
+        stable_keys = ("yun_host", "school_host", "school_id", "school_name", "platform", "app_edition")
         identity = {key: str(section.get(key, "")).strip() for key in stable_keys}
         return hashlib.sha256(_canonical(identity)).hexdigest()
+
+    def scope_for(self, config_text):
+        """Return the stable school scope after merging its legacy partition."""
+        scope = self.account_scope(config_text)
+        legacy_scope = self.legacy_account_scope(config_text)
+        migration = (legacy_scope, scope)
+        if legacy_scope != scope and migration not in self._migrated_scopes:
+            with self.lock:
+                if migration not in self._migrated_scopes:
+                    self._migrate_scope(legacy_scope, scope)
+                    self._migrated_scopes.add(migration)
+        return scope
 
     @staticmethod
     def _task_id(task_id):
@@ -76,11 +125,16 @@ class RouteCollections:
         return root / hashlib.sha256(task_id.encode("utf-8")).hexdigest()
 
     def routes_dir(self, scope, task_id):
-        """Internal materialized directory consumed by the route planner."""
+        """Legacy task directory kept for callers needing a JSON file path."""
         return self._task_root(scope, task_id) / "routes"
 
     def _manifest_path(self, scope, task_id):
         return self._task_root(scope, task_id) / "collection.json"
+
+    def _manifest_path_by_hash(self, scope, task_hash):
+        if not _CONTENT_ID.fullmatch(str(task_hash)):
+            raise ValueError("路线收藏任务目录无效。")
+        return self._scope_root(scope) / task_hash / "collection.json"
 
     def _blob_path(self, scope, content_id):
         if not _CONTENT_ID.fullmatch(str(content_id)):
@@ -148,8 +202,160 @@ class RouteCollections:
 
     def _write_manifest(self, scope, task_id, value):
         path = self._manifest_path(scope, task_id)
+        self._write_manifest_path(path, scope, value)
+
+    def _write_manifest_path(self, path, scope, value):
         self._ensure_inside(path, self._scope_root(scope))
         self._atomic_write(path, json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"))
+
+    def _migrate_scope(self, source_scope, target_scope):
+        source_root = self._scope_root(source_scope)
+        if not source_root.exists() and not source_root.is_symlink():
+            return
+        if source_root.is_symlink():
+            raise RouteManifestError(f"旧收藏目录不能是符号链接。{source_root}")
+        self._ensure_inside(source_root, self.root)
+        target_root = self._scope_root(target_scope)
+        if target_root.is_symlink():
+            raise RouteManifestError(f"新收藏目录不能是符号链接。{target_root}")
+        target_root.mkdir(parents=True, exist_ok=True)
+
+        for source_task in source_root.iterdir():
+            if not _CONTENT_ID.fullmatch(source_task.name):
+                continue
+            if source_task.is_symlink() or not source_task.is_dir():
+                raise RouteManifestError(f"旧收藏任务目录无效，已保留原文件。{source_task}")
+            self._ensure_inside(source_task, source_root)
+            source_manifest_path = source_task / "collection.json"
+            if source_manifest_path.exists() or source_manifest_path.is_symlink():
+                source_manifest = self._load_manifest(source_manifest_path, source_root)
+                legacy_ids = {}
+                source_records = list(source_manifest["routes"])
+                for operation in source_manifest["pending_deletions"]:
+                    source_records.extend(operation["routes"])
+                for record in source_records:
+                    raw = self._read_blob(source_scope, record["content_sha256"])
+                    self._write_blob(target_scope, raw)
+            else:
+                source_manifest, legacy_ids = self._legacy_task_manifest(
+                    source_scope, source_task, target_scope)
+
+            target_manifest_path = self._manifest_path_by_hash(target_scope, source_task.name)
+            target_task = target_manifest_path.parent
+            if target_task.is_symlink():
+                raise RouteManifestError(f"新收藏任务目录不能是符号链接。{target_task}")
+            if target_manifest_path.exists() or target_manifest_path.is_symlink():
+                target_manifest = self._load_manifest(target_manifest_path, target_root)
+            else:
+                target_route_dir = target_task / "routes"
+                if target_route_dir.is_dir() and any(target_route_dir.iterdir()):
+                    raise RouteManifestError(f"新收藏清单缺失，已保留原路线文件。{target_manifest_path}")
+                target_manifest = {"version": 1, "routes": [], "pending_deletions": []}
+
+            merged, route_ids = self._merge_manifests(target_manifest, source_manifest)
+            if _canonical(merged) != _canonical(target_manifest):
+                self._write_manifest_path(target_manifest_path, target_scope, merged)
+            preference_ids = ({old_id: route_ids.get(new_id, new_id)
+                               for old_id, new_id in legacy_ids.items()}
+                              if legacy_ids else route_ids)
+            self._migrate_preferences(source_task, target_task, target_root, preference_ids)
+
+    def _legacy_task_manifest(self, source_scope, source_task, target_scope):
+        route_dir = source_task / "routes"
+        if not route_dir.exists() and not route_dir.is_symlink():
+            return {"version": 1, "routes": [], "pending_deletions": []}, {}
+        if route_dir.is_symlink() or not route_dir.is_dir():
+            raise RouteManifestError(f"旧收藏路线目录无效，已保留原文件。{route_dir}")
+        self._ensure_inside(route_dir, self._scope_root(source_scope))
+        records, route_ids = [], {}
+        for path in route_dir.iterdir():
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".json":
+                raise RouteManifestError(f"旧收藏路线文件无效，已保留原文件。{path}")
+            raw = path.read_bytes()
+            content_id = self._write_blob(target_scope, raw)
+            route_id = path.stem if _ROUTE_ID.fullmatch(path.stem) else secrets.token_hex(16)
+            route_ids[path.stem] = route_id
+            records.append({"route_id": route_id, "name": path.stem[:160] or "路线",
+                            "content_sha256": content_id, "created_at": _now(),
+                            "provenance": {"source": "legacy"}})
+        return {"version": 1, "routes": records, "pending_deletions": []}, route_ids
+
+    def _merge_manifests(self, target, source):
+        merged = json.loads(json.dumps(target))
+        target_by_id = {}
+        for record in merged["routes"]:
+            target_by_id.setdefault(record["route_id"], ("active", record))
+        for operation in merged["pending_deletions"]:
+            for record in operation["routes"]:
+                target_by_id.setdefault(record["route_id"], ("pending", record))
+        route_ids = {}
+        used_ids = set(target_by_id)
+
+        source_rows = [("active", record) for record in source["routes"]]
+        source_rows.extend(("pending", record) for operation in source["pending_deletions"]
+                           for record in operation["routes"])
+        for role, record in source_rows:
+            route_id = record["route_id"]
+            existing = target_by_id.get(route_id)
+            if (existing and existing[0] == role and
+                    existing[1]["content_sha256"] == record["content_sha256"]):
+                route_ids[route_id] = route_id
+            elif existing or route_id in used_ids:
+                replacement = secrets.token_hex(16)
+                while replacement in used_ids:
+                    replacement = secrets.token_hex(16)
+                route_ids[route_id] = replacement
+                used_ids.add(replacement)
+            else:
+                route_ids[route_id] = route_id
+                used_ids.add(route_id)
+
+        for record in source["routes"]:
+            candidate = dict(record, route_id=route_ids[record["route_id"]])
+            if not any(current["route_id"] == candidate["route_id"] for current in merged["routes"]):
+                merged["routes"].append(candidate)
+
+        occupied_operations = {operation["operation_id"]: operation
+                               for operation in merged["pending_deletions"]}
+        for operation in source["pending_deletions"]:
+            candidate = dict(operation, routes=[dict(record, route_id=route_ids[record["route_id"]])
+                                                 for record in operation["routes"]])
+            operation_id = candidate["operation_id"]
+            existing = occupied_operations.get(operation_id)
+            if existing:
+                if _canonical(existing) == _canonical(candidate):
+                    continue
+                operation_id = secrets.token_hex(16)
+                while operation_id in occupied_operations:
+                    operation_id = secrets.token_hex(16)
+                candidate["operation_id"] = operation_id
+            merged["pending_deletions"].append(candidate)
+            occupied_operations[operation_id] = candidate
+
+        for key, value in source.items():
+            if key not in merged:
+                merged[key] = value
+        return merged, route_ids
+
+    def _migrate_preferences(self, source_task, target_task, target_root, route_ids):
+        source_path = source_task / "preferences.json"
+        target_path = target_task / "preferences.json"
+        if not source_path.exists() or target_path.exists() or target_path.is_symlink():
+            return
+        if source_path.is_symlink():
+            raise RouteManifestError(f"旧收藏偏好不能是符号链接。{source_path}")
+        self._ensure_inside(source_path, source_task.parent)
+        try:
+            value = json.loads(source_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(value, dict):
+            return
+        selected = value.get("selected_route_id")
+        if isinstance(selected, str) and selected in route_ids:
+            value["selected_route_id"] = route_ids[selected]
+        self._ensure_inside(target_path, target_root)
+        self._atomic_write(target_path, _canonical(value))
 
     def _read_blob(self, scope, content_id):
         path = self._blob_path(scope, content_id)
@@ -201,25 +407,25 @@ class RouteCollections:
             self._summaries.popitem(last=False)
         return summary
 
-    def _materialize(self, scope, task_id, records):
+    def _materialize_route(self, scope, task_id, record):
         directory = self.routes_dir(scope, task_id)
         self._ensure_inside(directory, self._scope_root(scope))
         directory.mkdir(parents=True, exist_ok=True)
         if directory.is_symlink():
             raise ValueError("收藏路线目录不能是符号链接。")
-        wanted = {record["route_id"] + ".json" for record in records}
-        for path in directory.iterdir():
-            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".json":
-                raise ValueError("收藏路线目录中包含无效文件。")
-            if path.name not in wanted:
-                path.unlink()
-        for record in records:
-            route_id = record.get("route_id")
-            if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
-                raise ValueError("收藏路线编号无效。")
-            path = directory / (route_id + ".json")
-            if not path.exists():
-                self._atomic_write(path, self._read_blob(scope, record["content_sha256"]))
+        route_id = record.get("route_id")
+        if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
+            raise ValueError("收藏路线编号无效。")
+        path = directory / (route_id + ".json")
+        raw = self._read_blob(scope, record["content_sha256"])
+        self._ensure_inside(path, self._scope_root(scope))
+        if path.is_symlink():
+            raise ValueError("收藏路线副本不能是符号链接。")
+        if path.exists():
+            if not path.is_file() or path.read_bytes() != raw:
+                raise ValueError("收藏路线副本与原始内容不一致，已保留原文件。")
+        else:
+            self._atomic_write(path, raw)
 
     @staticmethod
     def _find_route(manifest, route_id):
@@ -232,19 +438,21 @@ class RouteCollections:
         task_id = self._task_id(task_id)
         with self.lock:
             manifest = self._read_manifest(scope, task_id)
-            self._materialize(scope, task_id, manifest["routes"])
-            results = []
-            for record in manifest["routes"]:
-                summary = self._route_summary(scope, record["content_sha256"])
-                results.append({"route_id": record["route_id"], "id": record["route_id"],
-                                "name": record["name"], "display_name": record["name"],
-                                **summary, "provenance": dict(record.get("provenance") or {}),
-                                "path": str(self.routes_dir(scope, task_id) / (record["route_id"] + ".json"))})
-            pending = [{"id": op["operation_id"], "operation_id": op["operation_id"],
-                        "label": op.get("label", "删除的路线"), "count": len(op.get("routes", [])),
-                        "created_at": op.get("created_at")}
-                       for op in manifest["pending_deletions"]]
-            return {"task_id": task_id, "routes": results, "pending_deletions": pending}
+            return self._collection_view(scope, task_id, manifest)
+
+    def _collection_view(self, scope, task_id, manifest):
+        results = []
+        for record in manifest["routes"]:
+            summary = self._route_summary(scope, record["content_sha256"])
+            results.append({"route_id": record["route_id"], "id": record["route_id"],
+                            "name": record["name"], "display_name": record["name"],
+                            **summary, "provenance": dict(record.get("provenance") or {}),
+                            "path": str(self.routes_dir(scope, task_id) / (record["route_id"] + ".json"))})
+        pending = [{"id": op["operation_id"], "operation_id": op["operation_id"],
+                    "label": op.get("label", "删除的路线"), "count": len(op.get("routes", [])),
+                    "created_at": op.get("created_at")}
+                   for op in manifest["pending_deletions"]]
+        return {"task_id": task_id, "routes": results, "pending_deletions": pending}
 
     def import_routes(self, scope, task_id, entries):
         task_id = self._task_id(task_id)
@@ -289,10 +497,11 @@ class RouteCollections:
                 manifest["routes"].append(record)
                 existing[content_id] = record
                 imported.append({"route_id": route_id, "name": name, "duplicate": False})
-            self._write_manifest(scope, task_id, manifest)
-            self._materialize(scope, task_id, manifest["routes"])
+            view = self._collection_view(scope, task_id, manifest)
+            if imported and any(not result["duplicate"] for result in imported):
+                self._write_manifest(scope, task_id, manifest)
             return {"task_id": task_id, "imported": imported, "duplicates": duplicates,
-                    "routes": self.list(scope, task_id)["routes"]}
+                    "routes": view["routes"]}
 
     def rename(self, scope, task_id, route_id, name):
         task_id = self._task_id(task_id)
@@ -306,8 +515,9 @@ class RouteCollections:
         with self.lock:
             manifest = self._read_manifest(scope, task_id)
             self._find_route(manifest, route_id)["name"] = name
+            view = self._collection_view(scope, task_id, manifest)
             self._write_manifest(scope, task_id, manifest)
-            return self.list(scope, task_id)
+            return view
 
     def delete(self, scope, task_id, route_ids):
         task_id = self._task_id(task_id)
@@ -324,9 +534,11 @@ class RouteCollections:
             operation_id = secrets.token_hex(16)
             manifest["pending_deletions"].append({"operation_id": operation_id, "created_at": _now(),
                                                    "label": "删除的路线", "routes": selected})
+            for record in selected:
+                self._read_blob(scope, record["content_sha256"])
+            view = self._collection_view(scope, task_id, manifest)
             self._write_manifest(scope, task_id, manifest)
-            self._materialize(scope, task_id, manifest["routes"])
-            return {**self.list(scope, task_id), "operation_id": operation_id}
+            return {**view, "operation_id": operation_id}
 
     def undo(self, scope, task_id, operation_id):
         task_id = self._task_id(task_id)
@@ -346,13 +558,15 @@ class RouteCollections:
                 self._read_blob(scope, record["content_sha256"])
             manifest["routes"].extend(op.get("routes", []))
             del manifest["pending_deletions"][index]
+            view = self._collection_view(scope, task_id, manifest)
             self._write_manifest(scope, task_id, manifest)
-            self._materialize(scope, task_id, manifest["routes"])
-            return self.list(scope, task_id)
+            return view
 
     def export(self, scope, task_id, route_ids):
         task_id = self._task_id(task_id)
-        if not isinstance(route_ids, list) or not route_ids or len(route_ids) > 100:
+        if (not isinstance(route_ids, list) or not route_ids or len(route_ids) > 100 or
+                any(not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id)
+                    for route_id in route_ids)):
             raise ValueError("请选择 1–100 条有效路线。")
         if len(set(route_ids)) != len(route_ids):
             raise ValueError("导出列表包含重复路线。")
@@ -399,11 +613,40 @@ class RouteCollections:
             raise ValueError("路线编号无效。")
         with self.lock:
             manifest = self._read_manifest(scope, task_id)
-            self._find_route(manifest, route_id)
+            record = self._find_route(manifest, route_id)
             path = self.routes_dir(scope, task_id) / (route_id + ".json")
-            self._materialize(scope, task_id, manifest["routes"])
+            self._materialize_route(scope, task_id, record)
             self._ensure_inside(path, self._scope_root(scope))
             return path
+
+    def get_route(self, scope, task_id, route_id):
+        """Read one active route directly from its content-addressed blob."""
+        task_id = self._task_id(task_id)
+        if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
+            raise ValueError("路线编号无效。")
+        with self.lock:
+            manifest = self._read_manifest(scope, task_id)
+            record = self._find_route(manifest, route_id)
+            return {"route_id": record["route_id"], "name": record["name"],
+                    "content_sha256": record["content_sha256"],
+                    "raw": self._read_blob(scope, record["content_sha256"])}
+
+    def select_route(self, scope, task_id, route_id=None):
+        """Select from manifest entries and read only the selected route blob."""
+        task_id = self._task_id(task_id)
+        with self.lock:
+            manifest = self._read_manifest(scope, task_id)
+            if not manifest["routes"]:
+                raise ValueError("当前任务还没有收藏路线。")
+            if route_id in (None, ""):
+                record = secrets.choice(manifest["routes"])
+            else:
+                if not isinstance(route_id, str) or not _ROUTE_ID.fullmatch(route_id):
+                    raise ValueError("路线编号无效。")
+                record = self._find_route(manifest, route_id)
+            return {"route_id": record["route_id"], "name": record["name"],
+                    "content_sha256": record["content_sha256"],
+                    "raw": self._read_blob(scope, record["content_sha256"])}
 
     @staticmethod
     def _protected_ids(values):
@@ -469,14 +712,6 @@ class RouteCollections:
             referenced.update(record["content_sha256"] for record in manifest["routes"])
             for pending in manifest["pending_deletions"]:
                 referenced.update(record["content_sha256"] for record in pending["routes"])
-            route_dir = path.parent / "routes"
-            if route_dir.is_dir() and not route_dir.is_symlink():
-                self._ensure_inside(route_dir, scope_root)
-                active = {record["route_id"] + ".json" for record in manifest["routes"]}
-                for route_file in route_dir.iterdir():
-                    if (_ROUTE_ID.fullmatch(route_file.stem) and route_file.suffix == ".json" and
-                            route_file.name not in active and route_file.is_file() and not route_file.is_symlink()):
-                        route_file.unlink()
         blobs = scope_root / "content"
         if blobs.is_dir() and not blobs.is_symlink():
             self._ensure_inside(blobs, scope_root)

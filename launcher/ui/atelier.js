@@ -1,7 +1,8 @@
 (function () {
   'use strict';
 
-  const IS_LIVE = Boolean(window.LAUNCHER_KEY && window.LAUNCHER_KEY !== '__LAUNCHER_KEY__');
+  const IS_LIVE = window.location.protocol !== 'file:';
+  const runView = window.RunView.create({ durationMs: 280 });
 
   const WIZARD_STEPS = [
     { chamber: 'atelier', title: '检查运行环境', desc: '先确认核心运行环境是否就绪，缺少组件时点击「安装核心依赖」即可。' },
@@ -14,7 +15,8 @@
   const TILE_PROVIDERS = [
     { name: '高德中文', crs: 'gcj02', url: 'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', attr: '© AutoNavi', maxNativeZoom: 18 },
     { name: '高德卫星', crs: 'gcj02', url: 'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}', attr: '© AutoNavi Satellite', maxNativeZoom: 18 },
-    { name: 'Esri 卫星', crs: 'wgs84', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attr: '© Esri (WGS-84 自动纠偏)', maxNativeZoom: 17 }
+    { name: 'Esri 卫星', crs: 'wgs84', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attr: '© Esri (WGS-84 自动纠偏)', maxNativeZoom: 17 },
+    { name: '纯背景', crs: 'wgs84', url: null }
   ];
 
   const state = {
@@ -33,6 +35,10 @@
     planLatLngs: [],
     originalLatLngs: [],
     planMeta: null,
+    accountFormDirty: false,
+    accountDirtyFields: {},
+    demo: false,
+    terminalEnabled: false,
     selectedTaskId: '',
     selectionStatus: 'unknown',
     selectedRouteId: '',
@@ -45,7 +51,6 @@
     cadenceJitter: 4,
     randomize: true,
     running: false,
-    progressAnimation: null,
     selectedPhotoFile: null,
     paused: false,
     soundEnabled: false,
@@ -252,7 +257,7 @@
   }
 
   function accountReady() {
-    return state.readiness?.account ?? Object.values(state.account).every(Boolean);
+    return state.demo || (IS_LIVE ? Boolean(state.readiness?.account) : Object.values(state.account).every(Boolean));
   }
 
   function taskDistanceLabel(task) {
@@ -288,6 +293,10 @@
     const r = currentRoute();
     if (r && r.latlngs && r.latlngs.length >= 2) return r.latlngs;
     return [];
+  }
+
+  function progressMatchesPlan(snapshot = progressSnapshot) {
+    return Boolean(snapshot?.visible && (!snapshot.confirmed?.plan_id || snapshot.confirmed.plan_id === state.planMeta?.id));
   }
 
   // Aspect-ratio-preserving geographic projection so Art Canvas matches Real Map 1:1!
@@ -337,12 +346,27 @@
   let leafLayerGroup = null;
   let leafRunner = null;
   let leafRunnerPoints = [];
+  let leafRouteSignature = null;
+
+  function setTileStatus(message) {
+    const status = document.getElementById('map-tile-status');
+    status.textContent = message;
+    status.hidden = !message;
+  }
 
   function applyTileProvider() {
     if (!leafMap) return;
     if (leafTileLayer) leafMap.removeLayer(leafTileLayer);
+    leafTileLayer = null;
+    setTileStatus('');
     const p = TILE_PROVIDERS[state.tileIdx % TILE_PROVIDERS.length];
-    leafTileLayer = L.tileLayer(p.url, { maxZoom: 19, maxNativeZoom: p.maxNativeZoom || 18, attribution: p.attr }).addTo(leafMap);
+    if (p.url) {
+      const layer = L.tileLayer(p.url, { maxZoom: 19, maxNativeZoom: p.maxNativeZoom, attribution: p.attr }).addTo(leafMap);
+      leafTileLayer = layer;
+      layer.on('tileerror', () => {
+        if (leafTileLayer === layer) setTileStatus('底图未加载，轨迹仍可查看。可切换到纯背景。');
+      });
+    }
     const btn = document.getElementById('btn-tile-switch');
     if (btn) btn.textContent = '底图：' + p.name;
   }
@@ -355,8 +379,11 @@
     leafLayerGroup = L.layerGroup().addTo(leafMap);
   }
 
-  function syncLeafletRoute() {
+  function syncLeafletRoute(force = false) {
     if (!leafMap || !leafLayerGroup) return;
+    const signature = JSON.stringify([activeLatLngs(), state.checkpoints, state.theme]);
+    if (!force && signature === leafRouteSignature) return;
+    leafRouteSignature = signature;
     leafLayerGroup.clearLayers();
     leafRunner = null;
     const lls = activeLatLngs();
@@ -414,6 +441,7 @@
         }
       }, 60);
     }
+    scheduleFrame();
   }
 
   // ============================================================
@@ -467,7 +495,7 @@
     const n = pts.length;
     if (n === 0) return null;
     if (n === 1) return pts[0];
-    const t = state.running || state.progressAnimation ? Math.max(0, Math.min(1, tNorm)) : ((tNorm % 1) + 1) % 1;
+    const t = state.running || progressMatchesPlan() ? Math.max(0, Math.min(1, tNorm)) : ((tNorm % 1) + 1) % 1;
     const f = t * (n - 1);
     const i = Math.floor(f);
     const frac = f - i;
@@ -489,69 +517,70 @@
     ctx.lineTo(last[0], last[1]);
   }
 
+  const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let reducedMotion = Boolean(motionPreference?.matches);
+  motionPreference?.addEventListener?.('change', event => {
+    reducedMotion = event.matches;
+    scheduleFrame();
+  });
   let lastFrameTs = performance.now();
+  let frameRequest = null;
+  let progressSnapshot = runView.sample(lastFrameTs);
+  let lastAnnouncedMilestone = '';
 
-  function sampleRunProgress(now = performance.now()) {
-    const motion = state.progressAnimation;
-    if (!motion) return null;
-    const elapsed = motion.frozenMs ?? (now - motion.startedAt);
-    const t = motion.durationMs > 0 ? Math.max(0, Math.min(1, elapsed / motion.durationMs)) : 1;
-    const position = {...motion.target};
-    for (const key of ['uploaded_points', 'distance_km', 'route_time_s']) {
-      position[key] = motion.from[key] + (motion.target[key] - motion.from[key]) * t;
-    }
-    position.percent = position.point_count ? position.uploaded_points * 100 / position.point_count : 0;
-    return position;
+  function scheduleFrame() {
+    if (frameRequest === null && !document.hidden) frameRequest = requestAnimationFrame(frame);
   }
 
   function syncRunProgress(data, now = performance.now()) {
-    const target = data.progress;
-    if (!target || data.kind === 'shell' || data.dry_run) {
-      state.progressAnimation = null;
-      return;
+    progressSnapshot = runView.sync(data, now);
+    const confirmed = progressSnapshot.confirmed;
+    const runId = progressSnapshot.job_start_cursor ?? '';
+    const milestone = progressSnapshot.visible && confirmed
+      ? `${runId}:${confirmed.uploaded_points}/${confirmed.point_count}` : '';
+    if (milestone && milestone !== lastAnnouncedMilestone) {
+      lastAnnouncedMilestone = milestone;
+      document.getElementById('mph-announcement').textContent =
+        `已确认上传 ${confirmed.uploaded_points} / ${confirmed.point_count} 个点，${confirmed.percent.toFixed(1)}%。`;
     }
-    const runId = data.job_start_cursor;
-    const key = `${runId}:${target.uploaded_points}`;
-    const old = state.progressAnimation;
-    const failed = !data.running && data.exit_code !== 0;
-    if (old?.key === key) {
-      if (failed && old.frozenMs == null) old.frozenMs = Math.max(0, now - old.startedAt);
-      return;
-    }
-    const animation = target.animation;
-    const ageMs = (animation?.elapsed_s || 0) * 1000;
-    const durationMs = (animation?.duration_s || 0) * 1000;
-    const continuing = Boolean(old && old.runId === runId);
-    state.progressAnimation = {
-      key, runId,
-      from: continuing ? sampleRunProgress(now) : (animation?.from || target),
-      target,
-      startedAt: continuing ? now : now - ageMs,
-      durationMs: continuing ? Math.max(250, durationMs - ageMs) : durationMs,
-      frozenMs: (failed || animation?.frozen) ? (continuing ? 0 : ageMs) : null,
+    scheduleFrame();
+  }
+
+  function runProgressLabel(snapshot) {
+    const outcomes = {
+      accepted: '已受理', rejected: '未受理', unknown: '结果待确认', stopped: '已停止',
+      offline_ok: '离线检查完成', offline_route_rejected: '离线路线校验未通过',
+      offline_route_unchecked: '离线路线未核验'
     };
+    const phases = {
+      preflight: '正在核对路线', starting: '正在启动', uploading: '正在上传确认点',
+      checking_finish: '正在核对结果', trajectory_uploaded: '轨迹已提交',
+      finishing: '正在收尾', stopping: '正在停止', finished: '运行结束'
+    };
+    return outcomes[snapshot.outcome] || phases[snapshot.phase] || snapshot.status || '';
   }
 
   function renderRunProgress(now = performance.now()) {
     const wrap = document.getElementById('slim-progress-wrap');
     if (!wrap) return;
-    if (state.progressAnimation?.target.plan_id && state.planMeta?.id !== state.progressAnimation.target.plan_id) {
-      state.progressAnimation = null;
-    }
-    const progress = sampleRunProgress(now);
-    const visible = Boolean(state.running || progress);
+    progressSnapshot = runView.sample(now);
+    const confirmed = progressSnapshot.confirmed;
+    const visible = progressMatchesPlan(progressSnapshot);
     wrap.classList.toggle('visible', visible);
+    document.getElementById('mph-status').textContent = runProgressLabel(progressSnapshot);
     if (!visible) return;
-    const percent = progress?.percent || 0;
-    const uploaded = progress?.uploaded_points || 0;
-    const total = progress?.point_count || 0;
-    cometT = total > 1 ? Math.max(0, (uploaded - 1) / (total - 1)) : 0;
+    const percent = confirmed.percent;
+    const visual = progressSnapshot.visual;
+    cometT = visual?.fraction || 0;
     const fmtMS = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-    document.getElementById('mph-fill').style.transform = `scaleX(${percent / 100})`;
+    document.getElementById('mph-fill').style.transform = `scaleX(${(visual?.percent ?? percent) / 100})`;
+    const progressBar = document.getElementById('mph-progress');
+    const ariaPercent = String(Math.round(percent * 10) / 10);
+    if (progressBar.getAttribute('aria-valuenow') !== ariaPercent) progressBar.setAttribute('aria-valuenow', ariaPercent);
     for (const [id, text] of [
       ['mph-pct', `${percent.toFixed(1)}%`],
-      ['mph-dist', `${(progress?.distance_km || 0).toFixed(2)} / ${(progress?.total_distance_km || 0).toFixed(2)} KM`],
-      ['mph-time', `${fmtMS(progress?.route_time_s || 0)} / ${fmtMS(progress?.duration_s || 0)}`],
+      ['mph-dist', `${(confirmed.distance_km || 0).toFixed(2)} / ${(confirmed.total_distance_km || 0).toFixed(2)} KM`],
+      ['mph-time', `${fmtMS(confirmed.route_time_s || 0)} / ${fmtMS(confirmed.duration_s || 0)}`],
     ]) {
       const element = document.getElementById(id);
       if (element.textContent !== text) element.textContent = text;
@@ -559,23 +588,28 @@
   }
 
   function frame(now) {
+    frameRequest = null;
+    if (document.hidden) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTs) / 1000));
     lastFrameTs = now;
+    progressSnapshot = runView.sample(now);
     ctx.clearRect(0, 0, W, H);
     artZoom += (artZoomTarget - artZoom) * Math.min(1, dt * 10);
     artPanX += (artPanTargetX - artPanX) * Math.min(1, dt * 10);
     artPanY += (artPanTargetY - artPanY) * Math.min(1, dt * 10);
-    if (!state.paused) {
+    if (!state.paused && !reducedMotion) {
       animTime += dt * 0.85;
       const realDur = (state.planMeta && state.planMeta.durationSec > 30) ? state.planMeta.durationSec : 540;
-      if (!state.running && !state.progressAnimation) {
+      if (!state.running && !progressSnapshot.animating) {
         cometT = ((cometT + dt * (4.0 / realDur)) % 1);
       }
     }
+    const currentProgress = progressMatchesPlan(progressSnapshot);
+    if (currentProgress && progressSnapshot.visual) cometT = progressSnapshot.visual.fraction;
     renderRunProgress(now);
     if (state.viewMode === 'map' && leafRunnerPoints.length > 1) {
-      if (state.running || state.progressAnimation) {
-        const position = sampleAt(leafRunnerPoints, cometT);
+      if (progressSnapshot.running || currentProgress) {
+        const position = sampleAt(leafRunnerPoints, currentProgress ? progressSnapshot.visual.fraction : cometT);
         if (!leafRunner) {
           leafRunner = L.circleMarker(position, {
             radius: 7, color: '#fff', weight: 2, fillColor: cssVar('--accent'), fillOpacity: 1,
@@ -657,7 +691,7 @@
       }
 
       // Layer D & E: Only render Astrolabe & Trajectory on Home Stage (clean tranquil background on other pages!)
-      if (state.chamber === 'stage') {
+      if (state.chamber === 'stage' && state.viewMode === 'art') {
       // Layer D0: Subtle PRTS Tactical Isometric Crosshair Grid (fills center with architectural precision!)
       ctx.save();
       ctx.strokeStyle = contourColor;
@@ -874,7 +908,7 @@
 
       // Layer F: Luminous Silk Dust Motes & Interactive Ripples
       for (const p of particles) {
-        if (!state.paused) {
+        if (!state.paused && !reducedMotion) {
           p.x = (p.x + p.vx * (dt * 60) + 1) % 1;
           p.y = (p.y + p.vy * (dt * 60) + 1) % 1;
         }
@@ -884,6 +918,7 @@
         ctx.globalAlpha = p.alpha;
         ctx.fill();
       }
+      if (reducedMotion) ripples.length = 0;
       for (let i = ripples.length - 1; i >= 0; i--) {
         const rp = ripples[i];
         rp.r += 130 * dt;
@@ -898,23 +933,37 @@
       }
       ctx.restore();
     }
-    requestAnimationFrame(frame);
+    if (!reducedMotion || progressSnapshot.animating ||
+        Math.abs(artZoomTarget - artZoom) > 0.001 ||
+        Math.abs(artPanTargetX - artPanX) > 0.1 || Math.abs(artPanTargetY - artPanY) > 0.1 || ripples.length) {
+      scheduleFrame();
+    }
   }
-  requestAnimationFrame(frame);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      lastFrameTs = performance.now();
+      scheduleFrame();
+    }
+  });
+  window.addEventListener('resize', scheduleFrame);
+  scheduleFrame();
 
   canvas.addEventListener('pointermove', e => {
     mouse.x = e.clientX / Math.max(1, W);
     mouse.y = e.clientY / Math.max(1, H);
+    if (!reducedMotion) scheduleFrame();
   });
   canvas.addEventListener('wheel', e => {
     if (state.chamber !== 'stage' || state.viewMode !== 'art') return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.14 : 0.88;
     artZoomTarget = Math.max(0.45, Math.min(4.5, artZoomTarget * factor));
+    scheduleFrame();
   }, { passive: false });
 
   canvas.addEventListener('pointerdown', e => {
-    ripples.push({ x: e.clientX, y: e.clientY, r: 4, a: 0.55 });
+    if (!reducedMotion) ripples.push({ x: e.clientX, y: e.clientY, r: 4, a: 0.55 });
+    scheduleFrame();
     if (state.chamber === 'stage' && state.viewMode === 'art') {
       artDragging = true;
       dragStartX = e.clientX; dragStartY = e.clientY;
@@ -925,10 +974,12 @@
     if (!artDragging) return;
     artPanTargetX = panStartX + (e.clientX - dragStartX);
     artPanTargetY = panStartY + (e.clientY - dragStartY);
+    scheduleFrame();
   });
   window.addEventListener('pointerup', () => { artDragging = false; });
   canvas.addEventListener('dblclick', () => {
     artZoomTarget = 1.0; artPanTargetX = 0; artPanTargetY = 0;
+    scheduleFrame();
     showToast('已恢复居中视角');
   });
 
@@ -1228,25 +1279,37 @@
 
     // Human-friendly Readiness Indicator
     const strip = document.getElementById('readiness-strip');
-    const missing = [];
-    if (state.envOk === false) missing.push('请先到「运行环境」查看缺少的基础组件。');
-    if (!accountReady()) missing.push('请先到「账号与学校」填写并保存账号资料。');
-    if (!task) missing.push('请点击「读取任务」选择要参加的跑步任务。');
-    if (!list.length) missing.push(state.routeError || '请到「路线管理」为当前任务导入一条路线。');
-    if (list.length && !state.planMeta) missing.push('请点击「刷新路线」生成本次轨迹预览。');
-    if (state.planMeta && state.readiness?.checkpointOk === false) missing.push('右侧有打卡点未覆盖，可更换路线或调整后再试。');
-    if ((state.face.use_face || task?.face_required) && !state.readiness?.photo) missing.push('当前任务需要人脸核验，请先到「人脸照片」准备照片。');
-    if (state.envOk === null) missing.push('请到「运行环境」确认组件状态。');
-    if (!missing.length) {
-      strip.className = 'readiness-strip ready';
-      strip.textContent = '已就绪，建议先点击「离线检查」确认流程。';
-    } else {
+    const actions = [];
+    if (state.envOk === false) actions.push({ text: '请先到「运行环境」查看缺少的基础组件。', label: '检查环境', chamber: 'atelier', target: 'btn-check-env' });
+    if (!accountReady()) actions.push({ text: '请先到「账号与学校」填写并保存账号资料。', label: '填写账号', chamber: 'account', target: 'inp-token' });
+    if (!task) actions.push({ text: '请点击「读取任务」选择要参加的跑步任务。', label: '读取任务', chamber: 'stage', target: 'btn-sync-tasks-home' });
+    if (!list.length) actions.push({ text: state.routeError || '请到「路线管理」为当前任务导入一条路线。', label: '导入路线', chamber: 'gallery', target: 'btn-import-local' });
+    if (list.length && !state.planMeta) actions.push({ text: '请点击「刷新路线」生成本次轨迹预览。', label: '刷新路线', chamber: 'stage', target: 'btn-refresh-route' });
+    if (state.planMeta && state.readiness?.checkpointOk === false) actions.push({ text: '右侧有打卡点未覆盖，可更换路线或调整后再试。', label: '更新打卡点', chamber: 'stage', target: 'btn-refresh-cp' });
+    if ((state.face.use_face || task?.face_required) && !state.readiness?.photo) actions.push({ text: '当前任务需要人脸核验，请先到「人脸照片」准备照片。', label: '准备照片', chamber: 'photo', target: 'photo-dropzone' });
+    if (state.envOk === null) actions.push({ text: '请到「运行环境」确认组件状态。', label: '检查环境', chamber: 'atelier', target: 'btn-check-env' });
+    const action = actions[0];
+    const message = document.getElementById('readiness-message');
+    const actionButton = document.getElementById('readiness-action');
+    if (action) {
       strip.className = 'readiness-strip';
-      strip.textContent = missing[0];
+      message.textContent = action.text;
+      actionButton.textContent = action.label;
+      actionButton.hidden = false;
+      actionButton.dataset.chamber = action.chamber;
+      actionButton.dataset.target = action.target;
+    } else {
+      strip.className = 'readiness-strip ready';
+      message.textContent = '已就绪，建议先点击「离线检查」确认流程。';
+      actionButton.textContent = '离线检查';
+      actionButton.hidden = false;
+      actionButton.dataset.chamber = 'stage';
+      actionButton.dataset.target = 'btn-dry';
     }
 
     renderRuntime();
     if (state.viewMode === 'map') syncLeafletRoute();
+    scheduleFrame();
   }
 
   function renderRuntime() {
@@ -1254,10 +1317,24 @@
     const managed = runtime.kind === 'managed';
     const busy = runtime.running || runtime.install?.running;
     document.getElementById('status-halo').classList.toggle('running', Boolean(busy));
-    document.getElementById('status-text').textContent = runtime.install?.running ? '正在装组件' : runtime.status;
+    document.getElementById('status-text').textContent = runtime.install?.running ? '正在装组件' : runProgressLabel(runtime);
     document.getElementById('launch-label').textContent = managed ? '停止任务' : '开始运行';
-    document.getElementById('btn-launch').disabled = Boolean(!managed && (busy || state.historyLoading));
+    document.getElementById('btn-launch').disabled = Boolean(!managed && busy);
     document.getElementById('term-stop').disabled = !runtime.running;
+    const terminalEnabled = state.terminalEnabled;
+    const terminalInput = document.getElementById('term-input');
+    terminalInput.disabled = !runtime.running && !terminalEnabled;
+    terminalInput.placeholder = runtime.running ? '运行中可在这里回复提示…'
+      : terminalEnabled ? '输入本机 PowerShell 命令…' : 'PowerShell 未启用；请到「运行环境」→「高级调试」手动开启';
+    document.getElementById('term-submit').disabled = !runtime.running && !terminalEnabled;
+    document.getElementById('terminal-enable-status').textContent = terminalEnabled ? 'PowerShell 已为本次登录启用' : 'PowerShell 未启用';
+    document.getElementById('btn-enable-terminal').disabled = terminalEnabled;
+    document.getElementById('btn-enable-terminal').textContent = terminalEnabled ? '已启用' : '启用 PowerShell';
+    const install = runtime.install || {};
+    const cancelInstall = document.getElementById('btn-cancel-install');
+    cancelInstall.hidden = !install.running || !install.cancellable;
+    cancelInstall.disabled = Boolean(install.cancel_requested || !install.cancellable);
+    cancelInstall.textContent = install.cancel_requested ? '正在取消…' : '取消安装';
     for (const cid of ['select-task', 'select-route', 'btn-refresh-route', 'btn-refresh-cp', 'btn-sync-tasks-home', 'slider-jitter', 'slider-pace', 'slider-cadence', 'btn-save-run-cfg', 'btn-dry', 'inp-dist-min', 'inp-dist-max', 'btn-install-core', 'btn-install-photo', 'btn-check-env']) {
       const el = document.getElementById(cid);
       if (el) el.disabled = Boolean(busy);
@@ -1430,7 +1507,7 @@
 
     const histEl = document.getElementById('history-list');
     document.getElementById('history-status').textContent = state.historyLoading ? '读取中…'
-      : state.historyError ? '读取失败' : '按学期查找';
+      : state.historyError ? (state.historyRecords.length ? '读取失败 · 保留上次列表' : '读取失败') : '按学期查找';
     histEl.replaceChildren();
     if (!state.historyRecords.length) {
       const empty = document.createElement('div');
@@ -1616,10 +1693,20 @@
     if (name !== 'stage' && state.viewMode === 'map') setViewMode('art');
     syncTerminalUI();
     if (name === 'gallery') window.__LIVE_LOAD_HISTORY__?.();
+    if (name === 'account') window.__LIVE_LOAD_ACCOUNT_CONFIG__?.();
+    scheduleFrame();
   }
 
   document.querySelectorAll('.dock-item').forEach((btn, idx) => {
     btn.addEventListener('click', () => { chime(idx); switchChamber(btn.dataset.chamber); });
+  });
+
+  document.getElementById('readiness-action').addEventListener('click', e => {
+    const button = e.currentTarget;
+    switchChamber(button.dataset.chamber);
+    const target = document.getElementById(button.dataset.target);
+    if (target?.tagName === 'BUTTON' || target?.id === 'photo-dropzone') target.click();
+    else target?.focus();
   });
 
   document.querySelectorAll('[data-view-mode]').forEach(btn => {
@@ -1637,7 +1724,7 @@
     showToast('已切换底图：' + TILE_PROVIDERS[state.tileIdx].name);
   });
   document.getElementById('btn-map-recenter').addEventListener('click', () => {
-    syncLeafletRoute();
+    syncLeafletRoute(true);
     showToast('已重新居中到当前任务区域');
   });
 
@@ -1648,6 +1735,7 @@
       document.querySelectorAll('[data-theme-pick]').forEach(b => b.classList.toggle('active', b.dataset.themePick === state.theme));
       chime(idx + 2);
       if (state.viewMode === 'map') syncLeafletRoute();
+      scheduleFrame();
     });
   });
 
@@ -1695,6 +1783,7 @@
 
   // Preview-only optional demo loader
   document.getElementById('wizard-demo-btn').addEventListener('click', () => {
+    state.demo = true;
     const sampleLL = [
       [31.7484, 117.2518], [31.7498, 117.2518], [31.7506, 117.2526],
       [31.7506, 117.2544], [31.7498, 117.2552], [31.7484, 117.2552],
@@ -1873,7 +1962,8 @@
   document.getElementById('btn-reshuffle').addEventListener('click', () => {
     state.seed += 1;
     artZoomTarget = 1.0; artPanTargetX = 0; artPanTargetY = 0;
-    ripples.push({ x: W * 0.5, y: H * 0.48, r: 8, a: 0.6 });
+    if (!reducedMotion) ripples.push({ x: W * 0.5, y: H * 0.48, r: 8, a: 0.6 });
+    scheduleFrame();
     chime(3);
   });
 
@@ -2141,10 +2231,11 @@
     renderGallery();
     renderAccount();
     renderAtelier();
+    scheduleFrame();
   }
 
   window.__YUNTRAIL_ATELIER__ = {
-    state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderRuntime, renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress
+    state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderGallery, renderRuntime, renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress
   };
 
   renderAll();
@@ -2155,69 +2246,50 @@
 // Full Live Backend Bridge for launcher/server.py
 // ============================================================
 (function initLiveBridge() {
-  const KEY = window.LAUNCHER_KEY;
-  if (!KEY || KEY === '__LAUNCHER_KEY__') return;
-
-  try {
-    if (location.search.includes('key=')) {
-      sessionStorage.setItem('yuntrail-session', KEY);
-      history.replaceState(null, '', location.pathname + location.hash);
-    }
-  } catch (_) {}
-
+  if (window.location.protocol === 'file:') return;
   const hook = window.__YUNTRAIL_ATELIER__;
   if (!hook) return;
-  const { state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderRuntime,
+  const { state, toLatLng, renderAll, renderAccountFields, renderAtelier, renderStage, renderGallery, renderRuntime,
     renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress } = hook;
 
   let B = null;
   let cursor = 0;
-  let historySessionId = '';
-  let historyVersion = 0;
-  let historyLoadPromise = null;
-  let historyLoadedAt = 0;
+  let accountConfigRequest = null;
+  let accountConfigLoaded = false;
   let welcomeChecked = false;
   let actionPending = false;
   let installAnnouncement = '';
 
   async function api(path, data, method) {
+    const body = data === undefined ? undefined : JSON.stringify(data);
     const res = await fetch(path, {
       method: method || (data === undefined ? 'GET' : 'POST'),
       headers: {
-        'X-Launcher-Key': KEY,
         ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
-      body: data === undefined ? undefined : JSON.stringify(data),
+      body,
       cache: 'no-store',
+      credentials: 'same-origin',
     });
-    let payload = {};
-    try { payload = await res.json(); } catch (_) { payload = { error: 'HTTP ' + res.status }; }
-    if (!res.ok) throw new Error(payload.error || ('HTTP ' + res.status));
-    return payload;
+    return readApiResponse(res);
   }
 
-  function updateIniSection(configText, updates) {
-    const output = [];
-    let pending = {};
-    const flush = () => {
-      for (const [key, value] of Object.entries(pending)) output.push(`${key} = ${value}`);
-    };
-    for (const line of configText.split(/\r?\n/)) {
-      const section = line.match(/^\s*\[([^\]]+)\]/);
-      if (section) {
-        flush();
-        pending = { ...updates[section[1]] };
-      }
-      const key = line.match(/^\s*([^=:;#\s]+)\s*[=:]/)?.[1].toLowerCase();
-      if (key && Object.hasOwn(pending, key)) {
-        output.push(`${key} = ${pending[key]}`);
-        delete pending[key];
-      } else {
-        output.push(line);
-      }
+  async function readApiResponse(res) {
+    let payload = {};
+    try { payload = await res.json(); } catch (_) { payload = { error: 'HTTP ' + res.status }; }
+    if (res.status === 401) {
+      window.location.assign('/login');
+      const error = new Error(payload.error || '工作台登录已失效，正在返回登录页。');
+      error.status = 401;
+      throw error;
     }
-    flush();
-    return output.join('\n');
+    if (!res.ok) {
+      const error = new Error(payload.error || ('HTTP ' + res.status));
+      error.status = res.status;
+      error.kind = payload.error_kind;
+      throw error;
+    }
+    return payload;
   }
 
   function extractPlanLatLngs(plan) {
@@ -2323,43 +2395,17 @@
 
   function applyBootstrap(data, changed = '') {
     const initial = B === null;
-    const accountChanged = !initial && (
-      JSON.stringify(B.config_sections?.User) !== JSON.stringify(data.config_sections?.User) ||
-      JSON.stringify(B.config_sections?.Yun) !== JSON.stringify(data.config_sections?.Yun));
-    if (accountChanged) {
-      historyVersion += 1;
-      historyLoadPromise = null;
-      historyLoadedAt = 0;
-      historySessionId = '';
-      state.historyRecords = [];
-      state.historyChecked = false;
-      state.historyLoading = false;
-      state.historyError = '';
-      document.getElementById('select-term').replaceChildren(new Option('还没读取学期', ''));
-    }
+    state.demo = false;
+    if (!initial && B.account_revision !== data.account_revision) historyView.invalidate();
     B = data;
     state.routeError = data.route_error || '';
     const cfg = data.config_sections || {};
     const yun = cfg.Yun || {};
-    const user = cfg.User || {};
     const run = cfg.Run || {};
     const set = data.settings || {};
 
-    state.school = {
-      school_name: yun.school_name || '',
-      school_id: yun.school_id || '',
-      school_host: yun.school_host || '',
-      yun_host: yun.yun_host || '',
-      app_edition: yun.app_edition || ''
-    };
-    state.account = {
-      token: user.token || '',
-      device_id: user.device_id || '',
-      device_name: user.device_name || '',
-      sys_edition: user.sys_edition || '',
-      sys_version: user.sys_version || ''
-    };
-    if (initial || changed === 'photo') state.face = {
+    state.school.school_name = yun.school_name || '';
+    if (initial || changed === 'photo' || changed === 'restored') state.face = {
       use_face: Boolean(set.use_face),
       face_mirror: Boolean(set.face_mirror),
       face_photo: set.face_photo || '',
@@ -2437,15 +2483,13 @@
     document.getElementById('val-cadence').textContent = `${state.cadenceJitter} spm`;
     document.getElementById('inp-dist-min').value = String(state.distMin);
     document.getElementById('inp-dist-max').value = String(state.distMax);
-    if (initial || changed === 'photo') {
+    if (initial || changed === 'photo' || changed === 'restored') {
       document.getElementById('chk-use-face').checked = state.face.use_face;
       document.getElementById('chk-face-mirror').checked = state.face.face_mirror;
       document.getElementById('inp-face-photo').value = state.face.face_photo;
       document.getElementById('inp-face-det').value = state.face.face_detection;
     }
     if (initial && set.interpreter) document.getElementById('inp-interpreter').value = set.interpreter;
-    if (initial || changed === 'account') renderAccountFields();
-
     document.getElementById('btn-undo-delete').style.display =
       (data.delete_operations && data.delete_operations.length) ? 'inline-flex' : 'none';
 
@@ -2453,11 +2497,53 @@
     if (data.command_preview && Array.isArray(data.command_preview.command)) {
       document.getElementById('cmd-preview').textContent = data.command_preview.command.join(' ');
     }
-    ensureHistoryLoaded();
+    if (state.chamber === 'account' && changed !== 'account' && !accountConfigLoaded) window.__LIVE_LOAD_ACCOUNT_CONFIG__?.();
   }
 
   function field(id) {
     return document.getElementById(id).value.trim();
+  }
+
+  async function loadAccountConfig(force = false) {
+    if (!B) return;
+    if (accountConfigRequest) {
+      const pending = accountConfigRequest;
+      await pending;
+      if (!force) return;
+      return loadAccountConfig(true);
+    }
+    const request = (async () => {
+      const result = await api('/api/account/config', undefined, 'GET');
+      if (B.account_revision != null && B.account_revision !== result.account_revision) historyView.invalidate();
+      B = { ...B, revision: result.revision, account_revision: result.account_revision };
+      const dirtyValues = {};
+      if (!force) {
+        for (const id of Object.keys(state.accountDirtyFields)) dirtyValues[id] = document.getElementById(id).value;
+      }
+      const sections = result.config_sections || {};
+      state.school = { ...state.school, ...(sections.Yun || {}) };
+      state.account = { ...state.account, ...(sections.User || {}) };
+      state.accountDirtyFields = Object.fromEntries(Object.keys(dirtyValues).map(id => [id, true]));
+      state.accountFormDirty = Object.keys(dirtyValues).length > 0;
+      accountConfigLoaded = true;
+      renderAccountFields();
+      for (const [id, value] of Object.entries(dirtyValues)) document.getElementById(id).value = value;
+      renderAll();
+      return result;
+    })();
+    accountConfigRequest = request.finally(() => {
+      if (accountConfigRequest === tracked) accountConfigRequest = null;
+    });
+    const tracked = accountConfigRequest;
+    return tracked;
+  }
+  window.__LIVE_LOAD_ACCOUNT_CONFIG__ = () => loadAccountConfig().catch(error => showToast(`账号资料读取失败：${error.message || error}`));
+  for (const id of ['inp-token', 'inp-device-id', 'inp-device-name', 'inp-sys-edition', 'inp-sys-version',
+    'inp-school-name', 'inp-school-id', 'inp-school-host', 'inp-yun-host', 'inp-app-edition']) {
+    document.getElementById(id).addEventListener('input', () => {
+      state.accountDirtyFields[id] = true;
+      state.accountFormDirty = true;
+    });
   }
 
   function runDraft() {
@@ -2507,13 +2593,17 @@
     } else {
       Object.assign(settings, changes);
     }
-    const config_text = updateIniSection(B.config_text, updates);
-    applyBootstrap(await api('/api/save', { settings, config_text, revision: B.revision }), section);
+    if (section === 'account' && !accountConfigLoaded) {
+      throw new Error('工作台还没读到账户配置，请稍后再保存。');
+    }
+    const saved = await api('/api/save', { settings, config_updates: updates, revision: B.revision });
+    applyBootstrap(saved, section);
+    if (section === 'account') await loadAccountConfig(true);
   }
 
   async function prepareCurrentRoute() {
     const res = await api('/api/route/prepare', {});
-    applyBootstrap({ ...B, route_plan: res.plan, routes: res.routes });
+    applyBootstrap({ ...B, route_plan: res.plan });
   }
 
   async function runAction(handler) {
@@ -2526,7 +2616,6 @@
       showToast(err.message || String(err));
     } finally {
       actionPending = false;
-      ensureHistoryLoaded();
     }
   }
 
@@ -2551,7 +2640,7 @@
     return runAction(async () => {
       applyBootstrap(await api('/api/account/select-task', { task_id: taskId }));
       showToast(taskId ? '已选用这项任务。' : '已取消选择。');
-    });
+    }).then(() => ensureHistoryLoaded(false, true));
   }
   window.__LIVE_SELECT_TASK__ = selectTask;
   window.__LIVE_SELECT_ROUTE__ = async (routeId, returnHome = false) => {
@@ -2573,19 +2662,85 @@
     applyBootstrap(await api('/api/routes/delete', { task_id: state.selectedTaskId, route_ids: [routeId] }));
     showToast('路线已移除（可撤销）');
   });
-  window.__LIVE_IMPORT_FILES__ = files => runAction(async () => {
+  async function importRouteFiles(files) {
     if (!state.selectedTaskId) throw new Error('先在「路线管理」选一项任务，再导入路线。');
-    const entries = [];
-    for (const f of files) entries.push({ name: f.name, content: await f.text() });
-    const res = await api('/api/import-routes', { task_id: state.selectedTaskId, files: entries, activate: true });
-    applyBootstrap(res);
-    const duplicate = res.duplicates?.length || 0;
-    showToast(`已导入 ${entries.length - duplicate} 个路线文件${duplicate ? `，${duplicate} 个已存在` : ''}`);
-  });
+    const taskId = state.selectedTaskId;
+    const maxBytes = 32 * 1024 * 1024;
+    const maxFiles = 30;
+    const encoder = new TextEncoder();
+    const status = document.getElementById('import-status');
+    const failures = [];
+    let added = 0;
+    let duplicates = 0;
+    let batch = [];
+    status.hidden = true;
+    status.textContent = '';
+
+    const bodySize = entries => encoder.encode(JSON.stringify({ task_id: taskId, files: entries, activate: false })).byteLength;
+    const recordResult = result => {
+      applyBootstrap(result);
+      const imported = result.imported || [];
+      added += imported.filter(route => !route.duplicate).length;
+      duplicates += imported.filter(route => route.duplicate).length;
+      for (const rejected of result.rejected || []) failures.push(`${rejected.name}：${rejected.error}`);
+    };
+    const submitBatch = async entries => {
+      try {
+        recordResult(await api('/api/import-routes', { task_id: taskId, files: entries, activate: false }));
+      } catch (error) {
+        if (error.status === 401) throw error;
+        if (entries.length === 1) {
+          failures.push(`${entries[0].name}：${error.message || error}`);
+          return;
+        }
+        for (const entry of entries) {
+          try {
+            recordResult(await api('/api/import-routes', { task_id: taskId, files: [entry], activate: false }));
+          } catch (singleError) {
+            if (singleError.status === 401) throw singleError;
+            failures.push(`${entry.name}：${singleError.message || singleError}`);
+          }
+        }
+      }
+    };
+
+    for (const file of files) {
+      if (file.size > 8 * 1024 * 1024) {
+        failures.push(`${file.name}：文件超过 8 MiB`);
+        continue;
+      }
+      let entry;
+      try {
+        entry = { name: file.name, content: await file.text() };
+      } catch (error) {
+        failures.push(`${file.name}：读取失败`);
+        continue;
+      }
+      const singleSize = bodySize([entry]);
+      if (singleSize > maxBytes) {
+        failures.push(`${file.name}：编码后的请求超过 32 MiB`);
+        continue;
+      }
+      const nextBatch = [...batch, entry];
+      if (batch.length && (nextBatch.length > maxFiles || bodySize(nextBatch) > maxBytes)) {
+        await submitBatch(batch);
+        batch = [];
+      }
+      batch.push(entry);
+    }
+    if (batch.length) await submitBatch(batch);
+
+    const lines = [`新增 ${added} 条路线，${duplicates} 条已存在。`];
+    if (failures.length) lines.push(`未导入 ${failures.length} 个文件：${failures.join('；')}`);
+    status.textContent = lines.join('\n');
+    status.hidden = false;
+    showToast(failures.length ? `路线导入完成，${added} 条新增，${failures.length} 个文件未导入。` : `路线导入完成，新增 ${added} 条。`);
+  }
+  window.__LIVE_IMPORT_FILES__ = files => runAction(() => importRouteFiles(files));
   window.__LIVE_IMPORT_HISTORY__ = recordKey => runAction(async () => {
     if (!state.selectedTaskId) throw new Error('先选一项任务，再导入这条记录。');
     applyBootstrap(await api('/api/history/import', {
-      session_id: historySessionId,
+      session_id: historyView.snapshot.sessionId,
       record_key: recordKey,
       target_task_id: state.selectedTaskId,
       activate: true
@@ -2770,17 +2925,35 @@
       applyBootstrap(await api('/api/auth/login', {
         username: field('inp-login-user'), password: password.value, acknowledged: true
       }), 'account');
+      await loadAccountConfig(true);
       showToast('登录成功，Token 已自动写入');
     } finally {
       password.value = '';
     }
   });
 
-  async function fetchTermRecords(termKey, silent = false, version = historyVersion) {
-    const session = historySessionId;
-    const res = await api('/api/history/records', { session_id: session, term_key: termKey });
-    if (version !== historyVersion || session !== historySessionId) return;
-    state.historyRecords = (res.records || []).map(r => ({
+  intercept('btn-panel-change-password', async () => {
+    const current = document.getElementById('panel-current-password');
+    const next = document.getElementById('panel-new-password');
+    const confirm = document.getElementById('panel-confirm-password');
+    if (!current.value || !next.value || !confirm.value) throw new Error('请填完整工作台密码。');
+    if (next.value !== confirm.value) throw new Error('两次输入的新密码不一致。');
+    try {
+      await api('/api/panel/password', { current_password: current.value, new_password: next.value });
+      window.location.assign('/login?changed=1');
+    } finally {
+      current.value = '';
+      next.value = '';
+      confirm.value = '';
+    }
+  });
+  intercept('btn-panel-logout', async () => {
+    await api('/api/panel/logout', {});
+    window.location.assign('/login');
+  });
+
+  function historyRows(records) {
+    return (records || []).map(r => ({
       key: r.key,
       date: r.date || '',
       km: Number(r.distance_km || 0),
@@ -2788,98 +2961,46 @@
       source_task_id: r.source_task_id || r.task_id || '',
       duration: formatDuration(r.duration)
     }));
-    state.historyChecked = true;
-    renderAll();
-    if (!silent) showToast(`查询到 ${state.historyRecords.length} 条历史记录`);
   }
 
-  async function loadHistory(version, silent) {
-    const sel = document.getElementById('select-term');
-    const previousTerm = sel.selectedOptions?.[0]?.dataset.termIdentity;
-    const res = await api('/api/history/terms', {});
-    if (version !== historyVersion) return;
-    historySessionId = res.session_id || '';
-    state.historyRecords = [];
-    const terms = res.terms || [];
-    state.historyChecked = !terms.length;
-    renderAll();
-    sel.replaceChildren();
-    let selected = terms[0];
-    terms.forEach(t => {
-      const opt = document.createElement('option');
-      opt.value = t.key; opt.textContent = t.label || t.key;
-      opt.dataset.termIdentity = JSON.stringify([t.label, t.period]);
-      if (opt.dataset.termIdentity === previousTerm) selected = t;
-      sel.append(opt);
-    });
-    if (selected) {
-      sel.value = selected.key;
-      await fetchTermRecords(selected.key, silent, version);
+  let renderedTerms = null;
+  let renderedRecords = null;
+  const historyView = window.HistoryView.create(api, renderHistoryView);
+
+  function renderHistoryView(view) {
+    state.historyLoading = view.loading;
+    state.historyChecked = view.checked;
+    state.historyError = view.error;
+    if (view.records !== renderedRecords) {
+      renderedRecords = view.records;
+      state.historyRecords = historyRows(view.records);
     }
-    else {
-      sel.append(new Option('没有可选学期', ''));
-      if (!silent) showToast('这个账号还没有可查询的学期。');
+    const select = document.getElementById('select-term');
+    if (view.terms !== renderedTerms) {
+      renderedTerms = view.terms;
+      select.replaceChildren(...view.terms.map(term => new Option(term.label || term.key, term.key)));
+      if (!view.terms.length) select.append(new Option(view.checked ? '没有可选学期' : '还没读取学期', ''));
     }
+    if (!view.loading || view.selected) select.value = view.selected;
+    renderGallery();
+    renderRuntime();
   }
 
-  async function ensureHistoryLoaded(force = false) {
+  async function ensureHistoryLoaded(force = false, explicit = false) {
     if (!B?.readiness?.account || state.runtime.running || state.runtime.install?.running) return;
-    if (!force && (actionPending || (!state.selectedTaskId && state.chamber !== 'gallery'))) return;
-    if (historyLoadPromise) return historyLoadPromise;
-    if (state.historyLoading) return;
-    if (!force && (state.historyError || (state.historyChecked && Date.now() - historyLoadedAt < 1800000))) return;
-    const version = historyVersion;
-    const startedAt = Date.now();
-    state.historyLoading = true;
-    state.historyError = '';
-    renderAll();
-    historyLoadPromise = (async () => {
-      try {
-        await loadHistory(version, !force);
-        if (version === historyVersion) historyLoadedAt = startedAt;
-      } catch (error) {
-        if (version === historyVersion) {
-          state.historyError = error.message || String(error);
-          if (force) showToast(state.historyError);
-        }
-      } finally {
-        if (version === historyVersion) {
-          historyLoadPromise = null;
-          state.historyLoading = false;
-          renderAll();
-        }
-      }
-    })();
-    return historyLoadPromise;
+    if (!force && (actionPending || (!explicit && state.chamber !== 'gallery'))) return;
+    const loaded = await historyView.refresh(force);
+    if (force && loaded) showToast(`查询到 ${historyView.snapshot.records.length} 条历史记录`);
+    if (force && historyView.snapshot.error) showToast(historyView.snapshot.error);
   }
 
-  window.__LIVE_LOAD_HISTORY__ = () => ensureHistoryLoaded();
+  window.__LIVE_LOAD_HISTORY__ = () => ensureHistoryLoaded(false, true);
   intercept('btn-load-history', () => ensureHistoryLoaded(true));
   async function querySelectedTerm() {
-    const term_key = document.getElementById('select-term').value;
-    if (!term_key || !historySessionId || Date.now() - historyLoadedAt >= 1800000) {
-      await ensureHistoryLoaded(true);
-      return;
-    }
-    state.historyLoading = true;
-    state.historyError = '';
-    const version = historyVersion;
-    renderAll();
-    try {
-      await fetchTermRecords(term_key, false, version);
-    } catch (error) {
-      if (version === historyVersion) {
-        state.historyRecords = [];
-        state.historyChecked = false;
-        state.historyError = error.message || String(error);
-        throw error;
-      }
-    } finally {
-      if (version === historyVersion) {
-        state.historyLoading = false;
-        renderAll();
-      }
-    }
+    if (!B?.readiness?.account || state.runtime.running || state.runtime.install?.running) return;
+    const loaded = await historyView.select(document.getElementById('select-term').value);
+    if (loaded) showToast(`查询到 ${historyView.snapshot.records.length} 条历史记录`);
+    else if (historyView.snapshot.error) showToast(historyView.snapshot.error);
   }
   intercept('btn-fetch-records', querySelectedTerm);
   intercept('select-term', querySelectedTerm, 'change');
@@ -2907,6 +3028,138 @@
   }
   intercept('btn-install-core', () => installDependencies('core'));
   intercept('btn-install-photo', () => installDependencies('photo'));
+  intercept('btn-cancel-install', async () => {
+    const install = state.runtime.install;
+    if (!install?.install_id || !install.cancellable || install.cancel_requested) return;
+    const result = await api('/api/environment/install/cancel', { install_id: install.install_id });
+    applyRuntime({ ...state.runtime, install: result.install });
+    showToast(result.accepted ? '已请求取消依赖安装。' : '这次安装已不能取消。');
+  });
+  intercept('btn-enable-terminal', async () => {
+    const result = await api('/api/terminal/enable', {});
+    state.terminalEnabled = result.enabled === true;
+    renderRuntime();
+    showToast(state.terminalEnabled ? 'PowerShell 已为本次登录启用。' : '未能启用 PowerShell。');
+  });
+  intercept('btn-download-diagnostics', async () => {
+    const result = await api('/api/diagnostics', undefined, 'GET');
+    const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'YunTrail_diagnostics.json';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+    showToast('诊断 JSON 已下载。');
+  });
+  const localDataPanel = document.getElementById('local-data-panel');
+  const backupFile = document.getElementById('backup-file');
+  const cleanupChoices = Array.from(localDataPanel.querySelectorAll('.local-data-cleanup input'));
+  const restoreButton = document.getElementById('btn-backup-restore');
+  const cleanupButton = document.getElementById('btn-data-cleanup');
+
+  function dataOptions() {
+    return new URLSearchParams({
+      credentials: document.getElementById('backup-credentials').checked ? '1' : '0',
+      media: document.getElementById('backup-media').checked ? '1' : '0',
+    });
+  }
+
+  function formatDataSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KiB';
+    if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MiB';
+    return (bytes / 1024 ** 3).toFixed(1) + ' GiB';
+  }
+
+  async function loadLocalData() {
+    const note = document.getElementById('local-data-summary');
+    note.textContent = '正在统计占用…';
+    try {
+      const inventory = await api('/api/data');
+      const rows = document.createDocumentFragment();
+      for (const item of inventory.categories) {
+        const name = document.createElement('dt');
+        const value = document.createElement('dd');
+        name.textContent = item.label;
+        value.textContent = `${formatDataSize(item.bytes)} · ${item.files} 个文件`;
+        rows.append(name, value);
+      }
+      document.getElementById('local-data-categories').replaceChildren(rows);
+      note.textContent = '可管理资料占用：' + formatDataSize(inventory.total_bytes);
+    } catch (error) {
+      note.textContent = error.message;
+    }
+  }
+
+  localDataPanel.addEventListener('toggle', () => {
+    if (localDataPanel.open) loadLocalData();
+  });
+  backupFile.addEventListener('change', () => { restoreButton.disabled = !backupFile.files.length; });
+  for (const choice of cleanupChoices) {
+    choice.addEventListener('change', () => { cleanupButton.disabled = !cleanupChoices.some(item => item.checked); });
+  }
+  const backupLink = document.getElementById('btn-backup-download');
+  for (const id of ['backup-credentials', 'backup-media']) {
+    document.getElementById(id).addEventListener('change', () => {
+      backupLink.href = '/api/data/backup?' + dataOptions().toString();
+    });
+  }
+  backupLink.addEventListener('click', event => {
+    if (typeof window.showSaveFilePicker !== 'function') return;
+    event.preventDefault();
+    runAction(async () => {
+      try {
+        const destination = await window.showSaveFilePicker({
+          suggestedName: 'YunTrail_local_backup.zip',
+          types: [{ description: 'YunTrail ZIP 备份', accept: { 'application/zip': ['.zip'] } }],
+        });
+        const response = await fetch(backupLink.href, {
+          cache: 'no-store', headers: { Accept: 'application/zip' },
+        });
+        if (!response.ok) await readApiResponse(response);
+        if (response.status !== 200 || !response.body || Number(response.headers.get('Content-Length')) <= 0) {
+          throw new Error('没有收到有效的备份文件，请重试。');
+        }
+        const output = await destination.createWritable();
+        await response.body.pipeTo(output);
+        showToast('本机资料备份已保存。');
+      } catch (error) {
+        if (error.name !== 'AbortError') throw error;
+      }
+    });
+  });
+  intercept('btn-backup-restore', async () => {
+    const file = backupFile.files[0];
+    if (!file || !window.confirm('从这个备份恢复本机资料？替换前会保留当前配置的保护副本；收藏冲突不会被覆盖。')) return;
+    const options = dataOptions();
+    options.set('confirm', '1');
+    restoreButton.disabled = true;
+    try {
+      const res = await fetch('/api/data/restore?' + options.toString(), {
+        method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file, cache: 'no-store',
+      });
+      const restored = await readApiResponse(res);
+      applyBootstrap(restored.bootstrap, 'restored');
+      backupFile.value = '';
+      await loadLocalData();
+      showToast(`已恢复 ${restored.restored_files} 个文件`);
+    } finally {
+      restoreButton.disabled = !backupFile.files.length;
+    }
+  });
+  intercept('btn-data-cleanup', async () => {
+    const categories = cleanupChoices.filter(item => item.checked).map(item => item.value);
+    if (!categories.length || !window.confirm('彻底清理选中的旧资料？当前预览的完整编辑链、收藏和照片不会删除。')) return;
+    const result = await api('/api/data/cleanup', { categories, confirm: true });
+    for (const choice of cleanupChoices) choice.checked = false;
+    cleanupButton.disabled = true;
+    await loadLocalData();
+    showToast('已清理 ' + Object.values(result.removed).reduce((sum, count) => sum + count, 0) + ' 个文件');
+  });
+
   intercept('btn-shutdown', async () => {
     await api('/api/shutdown', {});
     showToast('后台服务已安全退出');
@@ -2960,7 +3213,6 @@
         appendTerminal(gap + res.events.map(ev => ev.text).join(''));
       }
       applyRuntime(res);
-      if (!res.running && state.chamber === 'gallery') ensureHistoryLoaded();
       const install = res.install;
       if (install?.install_id && !install.running && installAnnouncement !== install.install_id) {
         installAnnouncement = install.install_id;
