@@ -1,4 +1,4 @@
-"""Geometry helpers for distance based route generation and point editing.
+"""Geometry helpers for human-like distance route synthesis and point editing.
 
 This module deliberately has no network, UI, or runtime imports. It only works
 with the JSON task objects already present in the launcher.
@@ -8,8 +8,26 @@ from __future__ import annotations
 import copy
 import math
 import random
-from collections import defaultdict
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
+
+from route_humanizer import (
+    DEFAULT_ROUTE_PROFILE,
+    LocalProjection,
+    apply_corridor_offsets_global,
+    blend_observed_lap,
+    build_corridor_envelope,
+    compute_frames_and_curvature,
+    cumulative_distances_xy,
+    guard_checkpoints_on_path,
+    haversine_m,
+    normalize_route_profile,
+    pick_straight_phase_candidates,
+    profile_spec,
+    rotate_closed_loop,
+    sync_manage_list,
+    synthesize_human_kinematics,
+)
 
 EARTH_RADIUS_M = 6_371_000.0
 MAX_SEGMENT_M = 100.0
@@ -27,13 +45,7 @@ class RouteGeometryError(ValueError):
 
 def haversine_distance(first, second):
     """Return great-circle distance in metres for ``(lon, lat)`` pairs."""
-    lon1, lat1 = first
-    lon2, lat2 = second
-    lat1, lon1, lat2, lon2 = map(math.radians, (lat1, lon1, lat2, lon2))
-    dlat, dlon = lat2 - lat1, lon2 - lon1
-    value = (math.sin(dlat / 2.0) ** 2 +
-             math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2.0) ** 2)
-    return EARTH_RADIUS_M * 2.0 * math.asin(math.sqrt(min(1.0, value)))
+    return haversine_m(first, second)
 
 
 def _number(value, label, *, fallback=None):
@@ -115,8 +127,6 @@ def _shape_deviation(first, second, samples=21):
         segment = cum[high] - cum[low]
         amount = 0.0 if segment <= 1e-9 else (distance - cum[low]) / segment
         a, b = line[low], line[high]
-        # Local equirectangular interpolation is stable at the short route scales
-        # accepted here and avoids longitude wrap in the comparison.
         return (a[0] + (b[0] - a[0]) * amount,
                 a[1] + (b[1] - a[1]) * amount)
 
@@ -168,9 +178,6 @@ def _anchor_matches(coordinates, cumulative, radius_m=10.0):
                     deviation = math.hypot(x - projected[other][0], y - projected[other][1])
                     if deviation <= radius_m:
                         nearby.append((travelled, deviation, other))
-        # Dense GPS samples can place hundreds of coordinates within 10 m of
-        # each other. Keep one best anchor per ~20 m travelled-distance cluster
-        # so repeated laps stay cheap to find even for 30,000-point inputs.
         nearby.sort()
         groups = []
         for candidate in nearby:
@@ -188,22 +195,17 @@ def _anchor_matches(coordinates, cumulative, radius_m=10.0):
 def detect_stable_lap(coordinates):
     """Find a repeated, stable, same-direction closed lap from existing points.
 
-    Three visits to a boundary are required, giving two independently observed
-    traversals to compare. This intentionally rejects a route that only happens
-    to have nearby first and last points.
+    Also returns ``lap_slices`` listing every observed traversal so downstream
+    corridor synthesis can blend across real laps and learn track width.
     """
     if len(coordinates) < 12:
         raise RouteGeometryError('lap_not_found', '路线点太少，无法验证重复单圈')
-    _cumulative(coordinates)
     route_cumulative = _cumulative(coordinates)
     matches = _anchor_matches(coordinates, route_cumulative)
     candidates = []
     min_index_span = 8
     for start, occurrences in enumerate(matches):
         raw_ends = sorted(index for index in occurrences if index - start >= min_index_span)
-        # A 10 m spatial radius can match several adjacent GPS samples around
-        # the same lap crossing. Collapse each such crossing to its closest
-        # existing point before comparing directed shapes.
         groups = []
         for index in raw_ends:
             travelled = route_cumulative[index] - route_cumulative[start]
@@ -222,10 +224,8 @@ def detect_stable_lap(coordinates):
             high_dist = route_cumulative[middle] + first_length * 1.10
             low_index = bisect_left(route_cumulative, low_dist, lo=middle + 1)
             high_index = bisect_right(route_cumulative, high_dist, lo=low_index)
-            candidate_positions = [bisect_left(ends, low_index), bisect_left(ends, high_index)]
-            lower, upper = candidate_positions
+            lower, upper = bisect_left(ends, low_index), bisect_left(ends, high_index)
             for end in ends[lower:upper]:
-                second_length = route_cumulative[end] - route_cumulative[middle]
                 deviations = _shape_deviation_ranges(
                     coordinates, route_cumulative, start, middle, middle, end)
                 sorted_dev = sorted(deviations)
@@ -233,10 +233,7 @@ def detect_stable_lap(coordinates):
                 p90 = sorted_dev[min(len(sorted_dev) - 1, int(len(sorted_dev) * 0.9))]
                 if median > max(8.0, first_length * 0.025) or p90 > max(20.0, first_length * 0.07):
                     continue
-                # Count further shape-consistent traversals when present. For
-                # each next lap choose the recurrence nearest the expected
-                # distance; local 10 m neighbours are retained as candidates,
-                # then the directed shape check disambiguates them.
+                slices = [(start, middle), (middle, end)]
                 repeat_count = 2
                 last = end
                 reference_length = first_length
@@ -258,62 +255,94 @@ def detect_stable_lap(coordinates):
                             viable.append((med, abs(shape_length - reference_length), next_end))
                     if not viable:
                         break
-                    last = min(viable)[2]
+                    next_chosen = min(viable)[2]
+                    slices.append((last, next_chosen))
+                    last = next_chosen
                     repeat_count += 1
                 candidates.append((repeat_count, -median, first_length, start, middle, end,
-                                   median, p90))
+                                   median, p90, slices))
     if not candidates:
         raise RouteGeometryError(
             'lap_unreliable',
             '未能可靠识别到至少两圈同方向、形状稳定的重复单圈路线；请选含有重复圈段的路线')
-    # Prefer the most repeatedly observed lap, then the closest shape match,
-    # then the longer lap if two candidates are otherwise equally reliable.
     chosen = max(candidates, key=lambda item: (item[0], item[1], item[2]))
-    repeat_count, _, lap_length, start, middle, end, median, p90 = chosen
+    repeat_count, _, lap_length, start, middle, end, median, p90, slices = chosen
     return {'start_index': start, 'end_index': middle,
             'comparison_end_index': end, 'lap_length_m': lap_length,
             'observed_laps': repeat_count, 'median_deviation_m': median,
-            'p90_deviation_m': p90}
+            'p90_deviation_m': p90, 'lap_slices': slices}
 
 
-def _offset_lap(coordinates, max_offset_m, rng):
-    if max_offset_m <= 0 or len(coordinates) < 4:
-        return list(coordinates)
-    count = len(coordinates)
-    anchors = sorted(set([0, count - 1, *range(0, count, max(2, count // 10))]))
-    if anchors[-1] != count - 1:
-        anchors.append(count - 1)
-    vectors = [(0.0, 0.0)]
-    for _ in anchors[1:-1]:
-        angle = rng.uniform(0.0, math.tau)
-        radius = max_offset_m * math.sqrt(rng.random())
-        vectors.append((math.cos(angle) * radius, math.sin(angle) * radius))
-    vectors.append((0.0, 0.0))
-    offsets = [(0.0, 0.0)] * count
-    for part in range(len(anchors) - 1):
-        begin, finish = anchors[part], anchors[part + 1]
-        east0, north0 = vectors[part]
-        east1, north1 = vectors[part + 1]
-        width = max(1, finish - begin)
-        for index in range(begin, finish + 1):
-            t = (index - begin) / width
-            t = t * t * (3.0 - 2.0 * t)
-            offsets[index] = (east0 + (east1 - east0) * t,
-                              north0 + (north1 - north0) * t)
-    result = []
-    for (lon, lat), (east, north) in zip(coordinates, offsets):
-        lat_new = lat + north / 111_320.0
-        lon_scale = max(0.1, 111_320.0 * math.cos(math.radians(lat)))
-        result.append((lon + east / lon_scale, lat_new))
-    # Every lap shares its original anchor exactly, so the joins remain smooth.
-    result[0] = coordinates[0]
-    result[-1] = coordinates[0]
-    return result
+def _detect_single_loop(coordinates, route_cumulative):
+    """Fallback detector for a single closed loop (e.g., 1-lap campus ring)."""
+    total_m = route_cumulative[-1]
+    if len(coordinates) < 8 or total_m < 120.0:
+        return None
+    end_gap = haversine_distance(coordinates[0], coordinates[-1])
+    if end_gap <= min(35.0, max(15.0, total_m * 0.04)):
+        return {
+            'start_index': 0,
+            'end_index': len(coordinates) - 1,
+            'lap_length_m': total_m,
+            'observed_laps': 1,
+            'lap_slices': [(0, len(coordinates) - 1)],
+            'median_deviation_m': 0.0,
+            'p90_deviation_m': 0.0,
+        }
+    matches = _anchor_matches(coordinates, route_cumulative, radius_m=22.0)
+    best = None
+    for start, occurrences in enumerate(matches):
+        for end in occurrences:
+            if end - start < 8:
+                continue
+            length = route_cumulative[end] - route_cumulative[start]
+            if length < 120.0 or length > 5000.0:
+                continue
+            gap = haversine_distance(coordinates[start], coordinates[end])
+            score = (length, -gap)
+            if best is None or score > best[0]:
+                best = (score, start, end, length)
+    if best is None:
+        return None
+    _, start, end, length = best
+    if length < max(120.0, total_m * 0.35):
+        return None
+    return {
+        'start_index': start,
+        'end_index': end,
+        'lap_length_m': length,
+        'observed_laps': 1,
+        'lap_slices': [(start, end)],
+        'median_deviation_m': 0.0,
+        'p90_deviation_m': 0.0,
+    }
+
+
+def _detect_route_structure(coordinates):
+    """Classify route into multi_lap, single_loop, or corridor_out_and_back."""
+    route_cumulative = _cumulative(coordinates)
+    try:
+        lap = detect_stable_lap(coordinates)
+        return 'multi_lap', lap, route_cumulative
+    except RouteGeometryError:
+        pass
+    single = _detect_single_loop(coordinates, route_cumulative)
+    if single is not None:
+        return 'single_loop', single, route_cumulative
+    if route_cumulative[-1] < 60.0:
+        raise RouteGeometryError('lap_unreliable', '原路线过短，无法按里程生成路线')
+    return 'corridor_out_and_back', {
+        'start_index': 0,
+        'end_index': len(coordinates) - 1,
+        'lap_length_m': route_cumulative[-1],
+        'observed_laps': 0,
+        'lap_slices': [(0, len(coordinates) - 1)],
+        'median_deviation_m': 0.0,
+        'p90_deviation_m': 0.0,
+    }, route_cumulative
 
 
 def _interpolate_line(first, second, fraction):
-    # All accepted individual segments are <=100m, so this interpolation keeps
-    # the requested cut distance well below the five metre tolerance.
     return (first[0] + (second[0] - first[0]) * fraction,
             first[1] + (second[1] - first[1]) * fraction)
 
@@ -322,31 +351,150 @@ def _task_point_template(points, index):
     return copy.deepcopy(points[min(max(index, 0), len(points) - 1)])
 
 
-def _write_points(task, coordinates, times, steps, templates):
+def _ensure_max_segment(coords, templates, max_seg_m=92.0):
+    """Subdivide any segment approaching MAX_SEGMENT_M so output never trips route_gap."""
+    if len(coords) < 2:
+        return coords, templates
+    out_c = [coords[0]]
+    out_t = [templates[0]]
+    for i in range(1, len(coords)):
+        a, b = out_c[-1], coords[i]
+        d = haversine_distance(a, b)
+        if d <= 1e-6:
+            continue
+        if d > max_seg_m:
+            steps = int(math.ceil(d / (max_seg_m * 0.75)))
+            for s in range(1, steps):
+                frac = s / steps
+                out_c.append(_interpolate_line(a, b, frac))
+                out_t.append(copy.deepcopy(templates[i]))
+        out_c.append(b)
+        out_t.append(copy.deepcopy(templates[i]))
+    return out_c, out_t
+
+
+def _trim_to_distance(coords, templates, target_m):
+    """Trim a polyline cleanly to exact target_m metres."""
+    if len(coords) < 2:
+        return coords, templates
+    out_c = [coords[0]]
+    out_t = [templates[0]]
+    acc = 0.0
+    for i in range(1, len(coords)):
+        a, b = out_c[-1], coords[i]
+        d = haversine_distance(a, b)
+        if d <= 1e-6:
+            continue
+        remaining = target_m - acc
+        if remaining <= 0.0:
+            break
+        if d >= remaining:
+            frac = remaining / d
+            chosen = b if frac >= 0.999999 else _interpolate_line(a, b, frac)
+            out_c.append(chosen)
+            out_t.append(copy.deepcopy(templates[i]))
+            acc += haversine_distance(a, chosen)
+            break
+        out_c.append(b)
+        out_t.append(copy.deepcopy(templates[i]))
+        acc += d
+    return out_c, out_t
+
+
+def _checkpoint_coverage_score(coords, checkpoint_task):
+    """Quick score for candidate selection: (passes_all, hit_count, order_ok)."""
+    if not isinstance(checkpoint_task, dict):
+        return (True, 0, True)
+    checkpoints = checkpoint_task.get('points')
+    radius_m = checkpoint_task.get('radius_m')
+    if (not isinstance(checkpoints, list) or not checkpoints or
+            isinstance(radius_m, bool) or not isinstance(radius_m, (int, float)) or radius_m <= 0):
+        return (True, 0, True)
+    cp_list = [(float(cp[0]), float(cp[1])) for cp in checkpoints]
+    # Subsample slightly for fast candidate scoring while still preserving close hits.
+    step = max(1, len(coords) // 450)
+    sampled = coords[::step]
+    if sampled[-1] != coords[-1]:
+        sampled.append(coords[-1])
+    hit_indices = []
+    for cp in cp_list:
+        hits = [idx for idx, pt in enumerate(sampled) if haversine_distance(pt, cp) < radius_m * 0.98]
+        hit_indices.append(hits)
+    hit_count = sum(1 for h in hit_indices if h)
+    required = checkpoint_task.get('local_required_count') or len(cp_list)
+    order_ok = True
+    if checkpoint_task.get('order_rule') == 'ordered':
+        prev = -1
+        for hits in hit_indices:
+            found = next((idx for idx in hits if idx >= prev), None)
+            if found is None:
+                order_ok = False
+                break
+            prev = found
+    start_ok = True if not checkpoint_task.get('start_point_required') else bool(hit_indices[0])
+    end_ok = True if not checkpoint_task.get('end_point_required') else bool(hit_indices[-1])
+    passes = hit_count >= required and order_ok and start_ok and end_ok
+    return (passes, hit_count, order_ok)
+
+
+def _extract_baselines(body, source_points, start, end):
+    pace = _number(body.get('recodePace', 0), 'recodePace', fallback=0)
+    if pace <= 0:
+        source_duration = _number(body.get('duration', 0), 'duration', fallback=0)
+        source_distance = _number(body.get('recordMileage', 0), 'recordMileage', fallback=0)
+        pace = source_duration / 60.0 / source_distance if source_duration > 0 and source_distance > 0 else 6.2
+    cadence = _number(body.get('recodeCadence', 0), 'recodeCadence', fallback=0)
+    if cadence <= 0:
+        t0 = _number(source_points[start].get('runTime', 0), 'runTime', fallback=0)
+        t1 = _number(source_points[end].get('runTime', 0), 'runTime', fallback=0)
+        s0 = _number(source_points[start].get('runStep', 0), 'runStep', fallback=0)
+        s1 = _number(source_points[end].get('runStep', 0), 'runStep', fallback=0)
+        if t1 > t0 and s1 > s0:
+            cadence = (s1 - s0) * 60.0 / (t1 - t0)
+        else:
+            cadence = 168.0
+    return pace, cadence
+
+
+def _write_points(task, coordinates, times, steps, templates, *, speeds=None):
     body = task.setdefault('data', {})
     points = []
     mileage = 0.0
+    prev_time = 0
+    prev_step = 0
     for index, coordinate in enumerate(coordinates):
         if index:
             mileage += haversine_distance(coordinates[index - 1], coordinate)
         point = copy.deepcopy(templates[index])
         point['point'] = f'{coordinate[0]:.12f},{coordinate[1]:.12f}'
         point['runMileage'] = mileage
-        point['runTime'] = int(round(times[index]))
-        point['runStep'] = int(round(steps[index]))
+        raw_t = int(round(times[index]))
+        raw_s = int(round(steps[index]))
         if index == 0:
+            run_time = max(0, raw_t)
+            run_step = max(0, raw_s)
+        else:
+            run_time = max(prev_time, raw_t)
+            run_step = max(prev_step, raw_s)
+        prev_time = run_time
+        prev_step = run_step
+        point['runTime'] = run_time
+        point['runStep'] = run_step
+        if speeds is not None and index < len(speeds):
+            point['speed'] = speeds[index]
+        elif index == 0:
             point['speed'] = '0.0'
         else:
             delta_time = max(0, point['runTime'] - points[-1]['runTime'])
             delta_m = mileage - points[-1]['runMileage']
             point['speed'] = ('0.0' if delta_m <= 0.01 or delta_time <= 0
-                              else f'{delta_time / 60.0 / (delta_m / 1000.0):.2f}')
+                              else f'{min(25.0, delta_time / 60.0 / (delta_m / 1000.0)):.2f}')
         points.append(point)
     if len(points) < 2 or len(points) > MAX_POINTS:
         raise RouteGeometryError('point_limit', f'生成路线点数必须在 2～{MAX_POINTS} 之间')
     total_m = mileage
     duration = max(1, int(points[-1]['runTime'] - points[0]['runTime']))
-    step_count = max(0, int(round(steps[-1] - steps[0])))
+    step_count = max(0, int(points[-1]['runStep'] - points[0]['runStep']))
     body['pointsList'] = points
     body['duration'] = duration
     body['recordMileage'] = total_m / 1000.0
@@ -355,13 +503,192 @@ def _write_points(task, coordinates, times, steps, templates):
     return total_m
 
 
-def generate_distance_route(task, target_distance_km, max_offset_m=0.8, rng=None,
-                            duration_jitter_ratio=0.0, cadence_jitter_spm=0.0):
-    """Repeat a detected lap to a target length, cutting its final partial lap.
+def _smooth_close_xy(xy_pts):
+    """Close a detected lap gently over its trailing ~12% instead of snapping one jump."""
+    pts = list(xy_pts)
+    if len(pts) < 4:
+        if pts:
+            pts[-1] = pts[0]
+        return pts
+    dx = pts[0][0] - pts[-1][0]
+    dy = pts[0][1] - pts[-1][1]
+    if math.hypot(dx, dy) <= 1e-6:
+        pts[-1] = pts[0]
+        return pts
+    blend_n = min(len(pts) - 2, max(6, int(len(pts) * 0.14)))
+    start_i = len(pts) - 1 - blend_n
+    for offset in range(1, blend_n + 1):
+        t = offset / blend_n
+        w = t * t * (3.0 - 2.0 * t)
+        idx = start_i + offset
+        pts[idx] = (pts[idx][0] + dx * w, pts[idx][1] + dy * w)
+    pts[-1] = pts[0]
+    return pts
 
-    Returns ``(task_copy, metadata)``. The actual geometry is cut to within
-    centimetres of the sampled target and every repeated lap starts and ends at
-    the same existing anchor coordinate.
+
+def _build_closed_loop_skeleton(
+    lap_xy_list,
+    base_templates,
+    start_idx,
+    reverse,
+    target_m,
+    spec,
+    rng,
+    *,
+    randomize=True,
+):
+    """Assemble a multi-lap XY skeleton with per-lap real-trajectory blending."""
+    # Generous over-generation absorbs GPS jitter smoothing shrinkage on dense real tracks.
+    over_target = target_m * 1.15 + 120.0
+    out_xy = []
+    out_tmpls = []
+    out_fracs = []
+    out_lap_ids = []
+    acc = 0.0
+    lap_idx = 0
+    full_laps = 0
+    partial_fraction = 0.0
+
+    while acc < over_target:
+        if len(out_xy) >= MAX_POINTS - 8:
+            break
+        if randomize and len(lap_xy_list) >= 2:
+            raw_lap = blend_observed_lap(lap_xy_list, spec, rng)
+        else:
+            raw_lap = list(lap_xy_list[0])
+        rot_xy, rot_tmpls = rotate_closed_loop(raw_lap, base_templates, start_idx, reverse=reverse)
+        rot_cum = cumulative_distances_xy(rot_xy)
+        lap_len = max(1e-6, rot_cum[-1])
+        lap_done = True
+        for i in range(len(rot_xy)):
+            if lap_idx > 0 and i == 0:
+                continue
+            pt = rot_xy[i]
+            if out_xy:
+                seg_d = math.hypot(pt[0] - out_xy[-1][0], pt[1] - out_xy[-1][1])
+                if seg_d <= 1e-6:
+                    continue
+                acc += seg_d
+            out_xy.append(pt)
+            out_tmpls.append(rot_tmpls[i])
+            out_fracs.append(rot_cum[i] / lap_len)
+            out_lap_ids.append(lap_idx)
+            if acc >= over_target:
+                partial_fraction = rot_cum[i] / lap_len
+                lap_done = False
+                break
+        if lap_done:
+            full_laps += 1
+        lap_idx += 1
+        if lap_idx > 200:
+            break
+    return out_xy, out_tmpls, out_fracs, out_lap_ids, full_laps, partial_fraction
+
+
+def _build_corridor_skeleton(
+    coords_xy,
+    templates,
+    target_m,
+    reverse,
+    spec,
+    rng,
+    *,
+    randomize=True,
+    start_fraction=0.0,
+):
+    """Assemble an open-corridor skeleton (subsegment cut or smooth U-turn out-and-back)."""
+    base_xy = list(reversed(coords_xy)) if reverse else list(coords_xy)
+    base_tmpls = list(reversed(templates)) if reverse else list(templates)
+    cum = cumulative_distances_xy(base_xy)
+    total_m = max(1e-6, cum[-1])
+    over_target = target_m * 1.15 + 120.0
+
+    # Case 1: target fits inside a single pass -> take a varied contiguous slice.
+    if over_target <= total_m:
+        max_start_m = max(0.0, total_m - over_target)
+        start_m = max_start_m * max(0.0, min(1.0, start_fraction))
+        start_i = max(0, bisect_left(cum, start_m) - 1)
+        out_xy = [base_xy[start_i]]
+        out_tmpls = [base_tmpls[start_i]]
+        out_fracs = [cum[start_i] / total_m]
+        out_laps = [0]
+        acc = 0.0
+        for i in range(start_i + 1, len(base_xy)):
+            seg_d = math.hypot(base_xy[i][0] - out_xy[-1][0], base_xy[i][1] - out_xy[-1][1])
+            if seg_d <= 1e-6:
+                continue
+            acc += seg_d
+            out_xy.append(base_xy[i])
+            out_tmpls.append(base_tmpls[i])
+            out_fracs.append(cum[i] / total_m)
+            out_laps.append(0)
+            if acc >= over_target:
+                break
+        return out_xy, out_tmpls, out_fracs, out_laps, 0, min(1.0, target_m / total_m)
+
+    # Case 2: target longer than single pass -> smooth out-and-back with rounded turnaround.
+    out_xy = []
+    out_tmpls = []
+    out_fracs = []
+    out_laps = []
+    acc = 0.0
+    leg = 0
+    _, normals, _ = compute_frames_and_curvature(base_xy, cum, closed=False)
+    turn_side = 1.0 if (not randomize or rng.random() < 0.5) else -1.0
+
+    while acc < over_target and leg < 120:
+        forward = (leg % 2 == 0)
+        idxs = range(len(base_xy)) if forward else range(len(base_xy) - 1, -1, -1)
+        # Smoothly round the turnaround apex with a small lateral arc (~0.9m) so it is not a 180-deg spike.
+        if leg > 0 and out_xy:
+            end_i = 0 if forward else len(base_xy) - 1
+            nx, ny = normals[end_i]
+            apex_shift = 0.95 * turn_side * (1.0 if forward else -1.0)
+            apex = (base_xy[end_i][0] + nx * apex_shift, base_xy[end_i][1] + ny * apex_shift)
+            seg_d = math.hypot(apex[0] - out_xy[-1][0], apex[1] - out_xy[-1][1])
+            if seg_d > 0.05:
+                out_xy.append(apex)
+                out_tmpls.append(base_tmpls[end_i])
+                out_fracs.append(cum[end_i] / total_m)
+                out_laps.append(leg)
+                acc += seg_d
+        for pos, i in enumerate(idxs):
+            if leg > 0 and pos == 0:
+                continue
+            pt = base_xy[i]
+            if out_xy:
+                seg_d = math.hypot(pt[0] - out_xy[-1][0], pt[1] - out_xy[-1][1])
+                if seg_d <= 1e-6:
+                    continue
+                acc += seg_d
+            out_xy.append(pt)
+            out_tmpls.append(base_tmpls[i])
+            out_fracs.append(cum[i] / total_m)
+            out_laps.append(leg)
+            if acc >= over_target:
+                break
+        leg += 1
+    return out_xy, out_tmpls, out_fracs, out_laps, max(0, leg - 1), 0.5
+
+
+def generate_distance_route(
+    task,
+    target_distance_km,
+    max_offset_m=0.8,
+    rng=None,
+    duration_jitter_ratio=0.0,
+    cadence_jitter_spm=0.0,
+    *,
+    profile=DEFAULT_ROUTE_PROFILE,
+    randomize=None,
+    target_range_km=None,
+    checkpoint_task=None,
+):
+    """Synthesize a natural, human-like route matching target distance/range.
+
+    Supports multi-lap corridors, single loops, and open out-and-back routes
+    with three risk/randomness presets (conservative, balanced, expressive).
+    Returns ``(task_copy, metadata)``.
     """
     rng = rng or random
     target_m = _number(target_distance_km, 'distance target') * 1000.0
@@ -376,128 +703,330 @@ def generate_distance_route(task, target_distance_km, max_offset_m=0.8, rng=None
         raise RouteGeometryError('duration_jitter_out_of_range', 'table_duration_jitter_ratio 必须在 0～0.08 之间')
     if not 0.0 <= cadence_jitter_spm <= 10.0:
         raise RouteGeometryError('cadence_jitter_out_of_range', 'table_cadence_jitter_spm 必须在 0～10 之间')
+
+    profile_id = normalize_route_profile(profile)
+    spec = profile_spec(profile_id)
+    if randomize is None:
+        randomize = bool(max_offset_m > 0 or duration_jitter_ratio > 0 or cadence_jitter_spm > 0)
+    randomize = bool(randomize)
+
+    # Effective lateral safety cap: if randomize is enabled, let presets drive
+    # natural variation while still respecting user slider if raised/lowered.
+    if not randomize:
+        eff_max_offset = 0.0
+    else:
+        preset_cap = float(spec['single_lap_max_offset_m'])
+        eff_max_offset = max_offset_m if max_offset_m > 0 else preset_cap
+        # Even if user dragged slider to 8m, keep conservative/balanced bounded safely.
+        safety_ceiling = {'conservative': 2.2, 'balanced': 3.2, 'expressive': 4.2}[profile_id]
+        eff_max_offset = min(eff_max_offset, safety_ceiling)
+
     original = copy.deepcopy(task)
     body = original.get('data') or {}
     source_points = body.get('pointsList') or []
     coordinates = coordinates_from_task(original)
-    lap = detect_stable_lap(coordinates)
-    start, end = lap['start_index'], lap['end_index']
-    lap_coords = list(coordinates[start:end + 1])
-    lap_coords[-1] = lap_coords[0]
-    if len(lap_coords) > MAX_POINTS:
-        raise RouteGeometryError('point_limit', f'单圈点数超过 {MAX_POINTS}')
-    base_cumulative = _cumulative(lap_coords)
-    lap_length = base_cumulative[-1]
+    mode, struct, _ = _detect_route_structure(coordinates)
+    start, end = struct['start_index'], struct['end_index']
+    lap_length = struct['lap_length_m']
     if lap_length <= 0:
-        raise RouteGeometryError('lap_unreliable', '检测到的单圈长度无效')
+        raise RouteGeometryError('lap_unreliable', '检测到的路线长度无效')
 
-    source_times = [_number(source_points[index].get('runTime', 0), 'runTime', fallback=0)
-                    for index in range(start, end + 1)]
-    source_steps = [_number(source_points[index].get('runStep', 0), 'runStep', fallback=0)
-                    for index in range(start, end + 1)]
-    pace = _number(body.get('recodePace', 0), 'recodePace', fallback=0)
-    if pace <= 0:
-        source_duration = _number(body.get('duration', 0), 'duration', fallback=0)
-        source_distance = _number(body.get('recordMileage', 0), 'recordMileage', fallback=0)
-        pace = source_duration / 60.0 / source_distance if source_duration > 0 and source_distance > 0 else 7.0
-    cadence = _number(body.get('recodeCadence', 0), 'recodeCadence', fallback=0)
-    if cadence <= 0:
-        cadence = 150.0
+    base_pace, base_cadence = _extract_baselines(body, source_points, start, end)
+    proj = LocalProjection(coordinates)
 
-    segment_times, raw_step_deltas = [], []
-    for index in range(1, len(lap_coords)):
-        source_dt = source_times[index] - source_times[index - 1]
-        distance = base_cumulative[index] - base_cumulative[index - 1]
-        if source_dt <= 0:
-            source_dt = (distance / 1000.0 * pace * 60.0) if pace > 0 else 1.0
-        segment_times.append(max(0.05, source_dt))
-        raw_step_deltas.append(max(0.0, source_steps[index] - source_steps[index - 1]))
-    lap_duration = sum(segment_times)
-    raw_steps = sum(raw_step_deltas)
-    desired_lap_steps = cadence * lap_duration / 60.0
-    if raw_steps > 0 and abs(raw_steps - desired_lap_steps) <= max(2.0, desired_lap_steps * 0.20):
-        step_deltas = raw_step_deltas
+    # Build candidate target lengths within target_range_km when provided.
+    min_m = max_m = target_m
+    if target_range_km is not None:
+        r_min, r_max = float(target_range_km[0]) * 1000.0, float(target_range_km[1]) * 1000.0
+        if math.isfinite(r_min) and math.isfinite(r_max) and 0 < r_min <= r_max:
+            min_m, max_m = r_min, r_max
+    margin_m = min(5.0, max(0.0, (max_m - min_m) / 2.0))
+    safe_min_m, safe_max_m = min_m + margin_m, max_m - margin_m
+    candidate_targets = [max(safe_min_m, min(safe_max_m, target_m))]
+    if randomize and safe_max_m - safe_min_m > 20.0:
+        for _ in range(5):
+            candidate_targets.append(rng.uniform(safe_min_m, safe_max_m))
+
+    lap_xy_list: list[list[tuple[float, float]]] = []
+    envelope = None
+    chosen_phase = 0
+    chosen_target_m = candidate_targets[0]
+    chosen_start_frac = 0.0
+
+    if mode in ('multi_lap', 'single_loop'):
+        for s_i, e_i in struct['lap_slices']:
+            seg_c = list(coordinates[s_i:e_i + 1])
+            if len(seg_c) <= MAX_POINTS:
+                lap_xy_list.append(_smooth_close_xy([proj.to_xy(c) for c in seg_c]))
+        if not lap_xy_list:
+            raise RouteGeometryError('point_limit', f'单圈点数超过 {MAX_POINTS}')
+        base_templates = [_task_point_template(source_points, idx) for idx in range(start, end + 1)]
+        base_templates[-1] = copy.deepcopy(base_templates[0])
+        ref_xy = lap_xy_list[0]
+        ref_cum = cumulative_distances_xy(ref_xy)
+        _, _, ref_curv = compute_frames_and_curvature(ref_xy, ref_cum, closed=True)
+        envelope = build_corridor_envelope(lap_xy_list, spec, eff_max_offset)
+
+        phase_pool = (pick_straight_phase_candidates(ref_xy, ref_cum, ref_curv,
+                                                     float(spec['phase_shift_span']), rng, count=6)
+                      if randomize else [0])
+
+        # Evaluate candidate (phase, target_m) tuples for checkpoint safety & straight stop
+        # while always preserving the track's natural forward running direction.
+        scored = []
+        for ph in phase_pool[:5]:
+            for cand_t in candidate_targets[:4]:
+                sk_xy, sk_t, _, _, _, _ = _build_closed_loop_skeleton(
+                    lap_xy_list, base_templates, ph, False, cand_t, spec, rng, randomize=False)
+                sk_ll = [proj.to_lonlat(p) for p in sk_xy]
+                sk_ll, _ = _trim_to_distance(sk_ll, sk_t, cand_t)
+                cp_ok, hit_cnt, ord_ok = _checkpoint_coverage_score(sk_ll, checkpoint_task)
+                end_xy = [proj.to_xy(p) for p in sk_ll[-min(len(sk_ll), 15):]]
+                end_cum = cumulative_distances_xy(end_xy)
+                _, _, end_k = compute_frames_and_curvature(end_xy, end_cum, closed=False)
+                stop_curv = abs(end_k[-1]) if end_k else 0.0
+                phase_bonus = 0.2 if (randomize and ph != 0) else 0.0
+                score = (
+                    (100.0 if cp_ok else 0.0)
+                    + hit_cnt * 10.0
+                    + (5.0 if ord_ok else 0.0)
+                    - min(3.0, stop_curv * 40.0)
+                    + phase_bonus
+                    + (rng.uniform(0.0, 0.45) if randomize else 0.0)
+                )
+                scored.append((score, ph, cand_t))
+        best = max(scored, key=lambda item: item[0])
+        _, chosen_phase, chosen_target_m = best
+
+        sk_xy, sk_tmpls, sk_fracs, sk_laps, full_laps, partial_fraction = _build_closed_loop_skeleton(
+            lap_xy_list, base_templates, chosen_phase, False,
+            chosen_target_m, spec, rng, randomize=randomize)
+        base_ll = [proj.to_lonlat(p) for p in sk_xy]
+        # Build corridor envelope in the EXACT same spatially-aligned rotated frame as the skeleton.
+        start_xy = lap_xy_list[0][chosen_phase % max(1, len(lap_xy_list[0]) - 1)]
+        aligned_laps_xy = []
+        for idx_l, lxy in enumerate(lap_xy_list):
+            if idx_l == 0:
+                l_idx = chosen_phase
+            else:
+                body_len = max(1, len(lxy) - 1)
+                l_idx = min(range(body_len),
+                            key=lambda j: math.hypot(lxy[j][0] - start_xy[0], lxy[j][1] - start_xy[1]))
+            aligned_laps_xy.append(
+                rotate_closed_loop(lxy, [None] * len(lxy), l_idx, reverse=False)[0]
+            )
+        aligned_envelope = build_corridor_envelope(aligned_laps_xy, spec, eff_max_offset)
+        envelope = aligned_envelope
+        shifted_xy = (apply_corridor_offsets_global(
+            sk_xy, sk_fracs, sk_laps, aligned_envelope, spec, eff_max_offset, rng)
+            if randomize and eff_max_offset > 0 else list(sk_xy))
+        shifted_ll = [proj.to_lonlat(p) for p in shifted_xy]
     else:
-        raw_total = raw_steps or float(len(raw_step_deltas))
-        step_deltas = [value * desired_lap_steps / raw_total for value in
-                       (raw_step_deltas if raw_steps > 0 else [1.0] * len(raw_step_deltas))]
+        # Open corridor (point-to-point or out-and-back), preserving natural forward start.
+        raw_xy = [proj.to_xy(c) for c in coordinates]
+        base_templates = [_task_point_template(source_points, idx) for idx in range(len(coordinates))]
+        frac_pool = [rng.random() for _ in range(4)] if randomize else [0.0]
 
-    output_coords = [lap_coords[0]]
-    output_times = [0.0]
-    output_steps = [0.0]
-    templates = [_task_point_template(source_points, start)]
-    actual_distance = 0.0
-    elapsed, total_steps = 0.0, 0.0
-    full_laps = 0
-    partial_fraction = 0.0
-    loop_guard = 0
-    while actual_distance < target_m - 0.0001:
-        loop_guard += 1
-        if len(output_coords) >= MAX_POINTS:
-            raise RouteGeometryError('point_limit', f'生成路线超过 {MAX_POINTS} 个采样点，请缩短目标里程或减少模板采样点')
-        varied = _offset_lap(lap_coords, max_offset_m, rng)
-        if loop_guard > 1 and haversine_distance(output_coords[-1], varied[0]) > 0.01:
-            raise RouteGeometryError('seam_discontinuity', '重复单圈连接处不连续')
-        lap_completed = True
-        for segment_index in range(1, len(varied)):
-            first, second = varied[segment_index - 1], varied[segment_index]
-            segment_m = haversine_distance(first, second)
-            if segment_m > MAX_SEGMENT_M:
-                raise RouteGeometryError('route_gap', f'生成路线坐标段间距 {segment_m:.1f} 米，超过 100 米')
-            if segment_m <= 1e-6:
-                continue
-            remaining = target_m - actual_distance
-            fraction = min(1.0, remaining / segment_m)
-            chosen = second if fraction >= 1.0 else _interpolate_line(first, second, fraction)
-            actual_segment = haversine_distance(output_coords[-1], chosen)
-            if actual_segment > MAX_SEGMENT_M:
-                raise RouteGeometryError('route_gap', f'生成路线坐标段间距 {actual_segment:.1f} 米，超过 100 米')
-            output_coords.append(chosen)
-            dt = segment_times[segment_index - 1] * fraction
-            ds = step_deltas[segment_index - 1] * fraction
-            elapsed += dt
-            total_steps += ds
-            output_times.append(elapsed)
-            output_steps.append(total_steps)
-            templates.append(_task_point_template(source_points, start + segment_index))
-            actual_distance += actual_segment
-            if fraction < 1.0:
-                partial_fraction = fraction
-                lap_completed = False
-                break
-        if lap_completed:
-            full_laps += 1
-        if len(output_coords) > MAX_POINTS:
-            raise RouteGeometryError('point_limit', f'生成路线点数超过 {MAX_POINTS}')
-    # Formatting coordinates to eight decimals can introduce a tiny final
-    # distance shift, which remains far beneath the explicit five metre limit.
+        scored = []
+        for sf in frac_pool[:4]:
+            for cand_t in candidate_targets[:3]:
+                sk_xy, sk_t, _, _, _, _ = _build_corridor_skeleton(
+                    raw_xy, base_templates, cand_t, False, spec, rng,
+                    randomize=False, start_fraction=sf)
+                sk_ll = [proj.to_lonlat(p) for p in sk_xy]
+                sk_ll, _ = _trim_to_distance(sk_ll, sk_t, cand_t)
+                cp_ok, hit_cnt, ord_ok = _checkpoint_coverage_score(sk_ll, checkpoint_task)
+                score = (
+                    (100.0 if cp_ok else 0.0)
+                    + hit_cnt * 10.0
+                    + (5.0 if ord_ok else 0.0)
+                    + (rng.uniform(0.0, 0.35) if randomize else 0.0)
+                )
+                scored.append((score, sf, cand_t))
+        _, chosen_start_frac, chosen_target_m = max(scored, key=lambda item: item[0])
+
+        sk_xy, sk_tmpls, sk_fracs, sk_laps, full_laps, partial_fraction = _build_corridor_skeleton(
+            raw_xy, base_templates, chosen_target_m, False, spec, rng,
+            randomize=randomize, start_fraction=chosen_start_frac)
+        base_ll = [proj.to_lonlat(p) for p in sk_xy]
+        shifted_xy = (apply_corridor_offsets_global(
+            sk_xy, sk_fracs, sk_laps, None, spec, eff_max_offset, rng)
+            if randomize and eff_max_offset > 0 else list(sk_xy))
+        shifted_ll = [proj.to_lonlat(p) for p in shifted_xy]
+
+    # Guard checkpoints before trimming so hit points stay safely inside radii.
+    guarded_ll, guarded_tmpls = guard_checkpoints_on_path(base_ll, shifted_ll, sk_tmpls, checkpoint_task)
+    guarded_ll, guarded_tmpls = _ensure_max_segment(guarded_ll, guarded_tmpls)
+    output_coords, output_tmpls = _trim_to_distance(guarded_ll, guarded_tmpls, chosen_target_m)
+    output_coords, output_tmpls = _ensure_max_segment(output_coords, output_tmpls)
+
+    if len(output_coords) < 2 or len(output_coords) > MAX_POINTS:
+        raise RouteGeometryError('point_limit', f'生成路线点数必须在 2～{MAX_POINTS} 之间')
+
     final_distance = _cumulative(output_coords)[-1]
-    if final_distance > target_m + 5.0 or final_distance < target_m - 5.0:
-        raise RouteGeometryError('target_tolerance',
-                                 f'生成里程与目标相差 {abs(final_distance-target_m):.2f} 米，超过 5 米容差')
-    duration_factor = rng.uniform(1.0 - duration_jitter_ratio,
-                                  1.0 + duration_jitter_ratio)
-    adjusted_cadence = max(1.0, cadence + rng.uniform(-cadence_jitter_spm,
-                                                       cadence_jitter_spm))
-    output_times = [value * duration_factor for value in output_times]
-    target_steps = (output_times[-1] - output_times[0]) * adjusted_cadence / 60.0
-    source_steps_total = output_steps[-1] - output_steps[0]
-    if source_steps_total > 0:
-        step_scale = target_steps / source_steps_total
-        output_steps = [value * step_scale for value in output_steps]
+    if final_distance > chosen_target_m + 5.0 or final_distance < chosen_target_m - 5.0:
+        raise RouteGeometryError(
+            'target_tolerance',
+            f'生成里程与目标相差 {abs(final_distance - chosen_target_m):.2f} 米，超过 5 米容差')
+    if target_range_km is not None and (final_distance < min_m - 0.5 or final_distance > max_m + 0.5):
+        raise RouteGeometryError('target_tolerance', '生成里程超出目标范围，请重试')
+
+    output_times, output_steps, output_speeds, kin_meta = synthesize_human_kinematics(
+        output_coords,
+        base_pace,
+        base_cadence,
+        spec,
+        rng,
+        randomize=randomize,
+        duration_jitter_ratio=duration_jitter_ratio,
+        cadence_jitter_spm=cadence_jitter_spm,
+    )
+
     result = copy.deepcopy(original)
-    _write_points(result, output_coords, output_times, output_steps, templates)
+    _write_points(result, output_coords, output_times, output_steps, output_tmpls, speeds=output_speeds)
+    sync_manage_list(result.get('data') or {}, output_coords, checkpoint_task=checkpoint_task)
+
+    phase_frac = 0.0
+    if mode in ('multi_lap', 'single_loop') and lap_xy_list:
+        denom = max(1, len(lap_xy_list[0]) - 1)
+        phase_frac = round(chosen_phase / denom, 3)
+
     metadata = {
-        'strategy': 'distance', 'target_distance_km': target_m / 1000.0,
+        'strategy': 'distance',
+        'profile': profile_id,
+        'profile_label': spec['label'],
+        'generation_mode': mode,
+        'corridor_bounded': bool(envelope and envelope.get('has_empirical_corridor')),
+        'reversed': False,
+        'phase_shift_fraction': phase_frac,
+        'target_distance_km': chosen_target_m / 1000.0,
         'actual_distance_km': final_distance / 1000.0,
-        'lap_length_m': lap_length, 'lap_start_index': start,
-        'lap_end_index': end, 'observed_laps': lap['observed_laps'],
-        'full_laps': full_laps, 'partial_lap_fraction': partial_fraction,
-        'max_offset_m': max_offset_m,
-        'lap_match_median_deviation_m': lap['median_deviation_m'],
-        'lap_match_p90_deviation_m': lap['p90_deviation_m'],
-        'duration_factor': duration_factor,
-        'cadence': adjusted_cadence,
+        'lap_length_m': lap_length,
+        'lap_start_index': start,
+        'lap_end_index': end,
+        'observed_laps': struct['observed_laps'],
+        'full_laps': full_laps,
+        'partial_lap_fraction': round(partial_fraction, 3),
+        'max_offset_m': eff_max_offset,
+        'lap_match_median_deviation_m': struct['median_deviation_m'],
+        'lap_match_p90_deviation_m': struct['p90_deviation_m'],
+        'duration_factor': kin_meta.get('session_pace_factor', 1.0),
+        'cadence': kin_meta.get('session_cadence_spm', base_cadence),
+        'pace_style': kin_meta.get('pace_style', 'steady_cruise'),
+        'micro_pauses': kin_meta.get('micro_pauses', 0),
+        'pace_min': kin_meta.get('pace_min_min_per_km'),
+        'pace_max': kin_meta.get('pace_max_min_per_km'),
+        'cadence_min': kin_meta.get('cadence_min_spm'),
+        'cadence_max': kin_meta.get('cadence_max_spm'),
+    }
+    return result, metadata
+
+
+def humanize_original_route(
+    task,
+    max_offset_m=0.8,
+    rng=None,
+    duration_jitter_ratio=0.0,
+    cadence_jitter_spm=0.0,
+    *,
+    profile=DEFAULT_ROUTE_PROFILE,
+    randomize=True,
+    checkpoint_task=None,
+):
+    """Apply corridor-safe drift, optional legal reversal, and human kinematics to an original route."""
+    rng = rng or random
+    profile_id = normalize_route_profile(profile)
+    spec = profile_spec(profile_id)
+    max_offset_m = _number(max_offset_m, 'table_position_jitter_m')
+    duration_jitter_ratio = _number(duration_jitter_ratio, 'table_duration_jitter_ratio')
+    cadence_jitter_spm = _number(cadence_jitter_spm, 'table_cadence_jitter_spm')
+    if not 0.0 <= max_offset_m <= 8.0:
+        raise RouteGeometryError('drift_out_of_range', 'table_position_jitter_m 必须在 0～8 米之间')
+    if not 0.0 <= duration_jitter_ratio <= 0.08:
+        raise RouteGeometryError('duration_jitter_out_of_range', 'table_duration_jitter_ratio 必须在 0～0.08 之间')
+    if not 0.0 <= cadence_jitter_spm <= 10.0:
+        raise RouteGeometryError('cadence_jitter_out_of_range', 'table_cadence_jitter_spm 必须在 0～10 之间')
+
+    original = copy.deepcopy(task)
+    body = original.get('data') or {}
+    source_points = body.get('pointsList') or []
+    coords = coordinates_from_task(original)
+    _cumulative(coords)
+    base_pace, base_cadence = _extract_baselines(body, source_points, 0, len(coords) - 1)
+    if not randomize:
+        return original, {'strategy': 'original', 'profile': profile_id, 'profile_label': spec['label']}
+
+    proj = LocalProjection(coords)
+    safety_ceiling = {'conservative': 2.2, 'balanced': 3.2, 'expressive': 4.2}[profile_id]
+    eff_max_offset = min(max_offset_m if max_offset_m > 0 else float(spec['single_lap_max_offset_m']), safety_ceiling)
+
+    work_coords = list(coords)
+    work_tmpls = [_task_point_template(source_points, i) for i in range(len(source_points))]
+
+    work_xy = [proj.to_xy(c) for c in work_coords]
+    cum_xy = cumulative_distances_xy(work_xy)
+    total_xy = max(1e-6, cum_xy[-1])
+    fracs = [s / total_xy for s in cum_xy]
+    # Try learning empirical corridor if this original route happens to have multiple laps.
+    envelope = None
+    try:
+        lap = detect_stable_lap(work_coords)
+        laps_xy = []
+        for s_i, e_i in lap['lap_slices']:
+            seg = list(work_coords[s_i:e_i + 1])
+            seg[-1] = seg[0]
+            laps_xy.append([proj.to_xy(c) for c in seg])
+        if len(laps_xy) >= 2:
+            envelope = build_corridor_envelope(laps_xy, spec, eff_max_offset)
+            lap_len = max(1.0, lap['lap_length_m'])
+            fracs = [(s % lap_len) / lap_len for s in cum_xy]
+            lap_ids = [int(s // lap_len) for s in cum_xy]
+        else:
+            lap_ids = [0] * len(work_xy)
+    except RouteGeometryError:
+        lap_ids = [0] * len(work_xy)
+
+    shifted_xy = (apply_corridor_offsets_global(work_xy, fracs, lap_ids, envelope, spec, eff_max_offset, rng)
+                  if eff_max_offset > 0 else list(work_xy))
+    shifted_ll = [proj.to_lonlat(p) for p in shifted_xy]
+    guarded_ll, guarded_tmpls = guard_checkpoints_on_path(work_coords, shifted_ll, work_tmpls, checkpoint_task)
+    output_coords, output_tmpls = _ensure_max_segment(guarded_ll, guarded_tmpls)
+    _cumulative(output_coords)
+
+    output_times, output_steps, output_speeds, kin_meta = synthesize_human_kinematics(
+        output_coords, base_pace, base_cadence, spec, rng,
+        randomize=True,
+        duration_jitter_ratio=duration_jitter_ratio,
+        cadence_jitter_spm=cadence_jitter_spm,
+    )
+    result = copy.deepcopy(original)
+    total_m = _write_points(result, output_coords, output_times, output_steps, output_tmpls, speeds=output_speeds)
+    sync_manage_list(result.get('data') or {}, output_coords, checkpoint_task=checkpoint_task)
+    actual_max = max((haversine_distance(a, b) for a, b in zip(work_coords, output_coords)), default=0.0)
+    result['data']['_randomization'] = {
+        'profile': profile_id,
+        'maxOffsetM': eff_max_offset,
+        'actualMaxOffsetM': round(actual_max, 3),
+        'durationFactor': kin_meta.get('session_pace_factor', 1.0),
+        'cadence': kin_meta.get('session_cadence_spm', base_cadence),
+        'paceStyle': kin_meta.get('pace_style', 'steady_cruise'),
+    }
+    metadata = {
+        'strategy': 'original',
+        'profile': profile_id,
+        'profile_label': spec['label'],
+        'corridor_bounded': bool(envelope and envelope.get('has_empirical_corridor')),
+        'reversed': False,
+        'actual_distance_km': total_m / 1000.0,
+        'max_offset_m': eff_max_offset,
+        'duration_factor': kin_meta.get('session_pace_factor', 1.0),
+        'cadence': kin_meta.get('session_cadence_spm', base_cadence),
+        'pace_style': kin_meta.get('pace_style', 'steady_cruise'),
+        'micro_pauses': kin_meta.get('micro_pauses', 0),
+        'pace_min': kin_meta.get('pace_min_min_per_km'),
+        'pace_max': kin_meta.get('pace_max_min_per_km'),
+        'cadence_min': kin_meta.get('cadence_min_spm'),
+        'cadence_max': kin_meta.get('cadence_max_spm'),
     }
     return result, metadata
 
@@ -556,7 +1085,6 @@ def edit_task_coordinates(task, coordinates):
     else:
         profile_steps = [(max(0.0, value - raw_steps[0]) / old_step_delta) * total_step_count
                          for value in raw_steps]
-    # Clamp malformed source profiles to monotonic cumulative curves.
     for index in range(1, len(profile_times)):
         profile_times[index] = max(profile_times[index], profile_times[index - 1])
         profile_steps[index] = max(profile_steps[index], profile_steps[index - 1])
@@ -583,8 +1111,6 @@ def edit_task_coordinates(task, coordinates):
         steps[0] = 0.0
         steps[-1] = float(total_step_count)
 
-    # Reuse source point fields at the nearest distance progress. The geometry
-    # and all derived fields below are always replaced.
     templates = []
     for distance in new_cumulative:
         source_distance = distance / new_length * source_length
@@ -600,4 +1126,3 @@ def edit_task_coordinates(task, coordinates):
 
 # Public alias used by callers that describe the operation as an edit.
 edit_task_geometry = edit_task_coordinates
-

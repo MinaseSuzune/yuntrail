@@ -13,7 +13,8 @@ import sys
 import threading
 from datetime import datetime, timezone
 from route_geometry import (RouteGeometryError, edit_task_coordinates,
-                            generate_distance_route)
+                            generate_distance_route, humanize_original_route)
+from route_humanizer import DEFAULT_ROUTE_PROFILE, normalize_route_profile
 from core.route_validation import validate_route_data
 from route_collections import RouteCollections
 
@@ -57,6 +58,7 @@ def _legacy_inputs(settings, config_text, *, folder_override=None):
     route_strategy = settings.get('route_strategy', 'original')
     if route_strategy not in ('original', 'distance'):
         raise ValueError('路线策略必须是 original 或 distance')
+    route_profile = normalize_route_profile(settings.get('route_profile', DEFAULT_ROUTE_PROFILE))
     distance_min_km = float(settings.get('distance_min_km', _DEFAULT_DISTANCE_MIN_KM))
     distance_max_km = float(settings.get('distance_max_km', _DEFAULT_DISTANCE_MAX_KM))
     if (not math.isfinite(distance_min_km) or not math.isfinite(distance_max_km) or
@@ -65,7 +67,7 @@ def _legacy_inputs(settings, config_text, *, folder_override=None):
         raise ValueError('最小、最大里程都需要大于零，且最小值不能超过最大值')
     identity = {'mode': settings['mode'], 'folder': str(folder),
                 'selected_route_id': str(settings.get('selected_route_id', '')) if 'selected_route_id' in settings else int(settings.get('route_index', -1)), 'randomize': bool(settings['randomize']),
-                'route_strategy': route_strategy,
+                'route_strategy': route_strategy, 'route_profile': route_profile,
                 'distance_min_km': distance_min_km, 'distance_max_km': distance_max_km,
                 'task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
                 'school': dict(conf.items('Yun')) if conf.has_section('Yun') else {},
@@ -135,6 +137,7 @@ def inputs(settings, config_text, *, route_source=None, source_path=None, rng=No
     route_strategy = settings.get('route_strategy', 'original')
     if route_strategy not in ('original', 'distance'):
         raise ValueError('路线策略必须是 original 或 distance')
+    route_profile = normalize_route_profile(settings.get('route_profile', DEFAULT_ROUTE_PROFILE))
     distance_min_km = float(settings.get('distance_min_km', _DEFAULT_DISTANCE_MIN_KM))
     distance_max_km = float(settings.get('distance_max_km', _DEFAULT_DISTANCE_MAX_KM))
     if (not math.isfinite(distance_min_km) or not math.isfinite(distance_max_km) or
@@ -148,6 +151,7 @@ def inputs(settings, config_text, *, route_source=None, source_path=None, rng=No
     identity = {'mode': settings['mode'], 'folder': str(folder) if folder is not None else None,
                 'selected_route_id': str(settings.get('selected_route_id', '')),
                 'randomize': bool(settings['randomize']), 'route_strategy': route_strategy,
+                'route_profile': route_profile,
                 'distance_min_km': distance_min_km, 'distance_max_km': distance_max_km,
                 'task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
                 'school_scope': RouteCollections.account_scope(config_text),
@@ -230,67 +234,86 @@ class RoutePlanner:
         self._advance_pointer(plan_id)
         return plan
 
-    def generate(self, settings, config_text, route_source=None):
+    def build_candidate(self, settings, config_text, route_source=None, checkpoint_task=None):
+        """Synthesize a candidate (task, plan) pair in memory without persisting it yet."""
+        if settings['mode'] != 'table':
+            raise ValueError('本次路线预览只适用于打表模式')
+        seed = secrets.randbits(64)
+        rng = random.Random(seed)
+        fingerprint, assets, conf = inputs(settings, config_text,
+                                           route_source=route_source, rng=rng)
+        source = assets[0]
+        raw = source['raw']
+        original = json.loads(raw.decode('utf-8-sig'))
+        validate_route_data(original)
+        route_strategy = settings.get('route_strategy', 'original')
+        route_profile = normalize_route_profile(settings.get('route_profile', DEFAULT_ROUTE_PROFILE))
+        randomize = bool(settings['randomize'])
+        pos_jitter = conf.getfloat('Run', 'table_position_jitter_m', fallback=.8)
+        dur_jitter = conf.getfloat('Run', 'table_duration_jitter_ratio', fallback=.03)
+        cad_jitter = conf.getfloat('Run', 'table_cadence_jitter_spm', fallback=4)
+        task, geometry = original, {'strategy': route_strategy, 'profile': route_profile}
+        if route_strategy == 'distance':
+            min_km = float(settings.get('distance_min_km', _DEFAULT_DISTANCE_MIN_KM))
+            max_km = float(settings.get('distance_max_km', _DEFAULT_DISTANCE_MAX_KM))
+            margin = min(0.005, max(0.0, (max_km - min_km) / 2.0))
+            low, high = min_km + margin, max_km - margin
+            target_km = rng.uniform(low, high) if high > low else low
+            task, geometry = generate_distance_route(
+                original, target_km,
+                max_offset_m=(pos_jitter if randomize else 0.0),
+                rng=rng,
+                duration_jitter_ratio=(dur_jitter if randomize else 0.0),
+                cadence_jitter_spm=(cad_jitter if randomize else 0.0),
+                profile=route_profile,
+                randomize=randomize,
+                target_range_km=(min_km, max_km),
+                checkpoint_task=checkpoint_task)
+            actual_km = float(task['data']['recordMileage'])
+            if actual_km < min_km - 1e-6 or actual_km > max_km + 1e-6:
+                raise ValueError('生成后的路线里程超出所选范围，请重新生成')
+        elif randomize:
+            task, geometry = humanize_original_route(
+                original,
+                max_offset_m=pos_jitter,
+                rng=rng,
+                duration_jitter_ratio=dur_jitter,
+                cadence_jitter_spm=cad_jitter,
+                profile=route_profile,
+                randomize=True,
+                checkpoint_task=checkpoint_task)
+        original_summary, prepared = summary(original), summary(task)
+        plan_id = secrets.token_hex(16)
+        plan = {'id': plan_id, 'created_at': datetime.now(timezone.utc).isoformat(),
+                'seed': str(seed), 'fingerprint': fingerprint, 'fingerprint_version': 2,
+                'source_kind': source['kind'], 'source_content_sha256': source['content_sha256'],
+                'source_name': source['name'], 'source_route_id': source['route_id'],
+                'source_task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
+                'source_index': source.get('index', 0),
+                'source_path': source['path'], 'original': original_summary,
+                'prepared': prepared, 'randomize': randomize,
+                'strategy': route_strategy, 'profile': route_profile, 'geometry': geometry,
+                'revision': 1, 'parent_id': None, 'root_id': plan_id,
+                'edited': False,
+                'randomization': (task['data'].get('_randomization', {})
+                                  if randomize and route_strategy == 'original'
+                                  else ({'profile': route_profile,
+                                         'durationFactor': geometry.get('duration_factor'),
+                                         'cadence': geometry.get('cadence'),
+                                         'maxOffsetM': geometry.get('max_offset_m'),
+                                         'paceStyle': geometry.get('pace_style')}
+                                        if randomize and route_strategy == 'distance' else {}))}
+        return task, plan
+
+    def commit_candidate(self, task, plan):
         with _PLAN_LOCK:
-            if settings['mode'] != 'table':
-                raise ValueError('本次路线预览只适用于打表模式')
-            seed = secrets.randbits(64)
-            rng = random.Random(seed)
-            fingerprint, assets, conf = inputs(settings, config_text,
-                                               route_source=route_source, rng=rng)
-            source = assets[0]
-            raw = source['raw']
-            original = json.loads(raw.decode('utf-8-sig'))
-            validate_route_data(original)
-            route_strategy = settings.get('route_strategy', 'original')
-            task, geometry = original, {'strategy': route_strategy}
-            if route_strategy == 'distance':
-                min_km = float(settings.get('distance_min_km', _DEFAULT_DISTANCE_MIN_KM))
-                max_km = float(settings.get('distance_max_km', _DEFAULT_DISTANCE_MAX_KM))
-                # A 5 m interior margin keeps the serialized geometry inside
-                # either chosen bound when the range has enough width.
-                margin = min(0.005, max(0.0, (max_km - min_km) / 2.0))
-                low, high = min_km + margin, max_km - margin
-                target_km = rng.uniform(low, high) if high > low else low
-                randomize = bool(settings['randomize'])
-                task, geometry = generate_distance_route(
-                    original, target_km,
-                    max_offset_m=(conf.getfloat('Run', 'table_position_jitter_m', fallback=.8)
-                                  if randomize else 0.0),
-                    rng=rng,
-                    duration_jitter_ratio=(conf.getfloat('Run', 'table_duration_jitter_ratio', fallback=.03)
-                                           if randomize else 0.0),
-                    cadence_jitter_spm=(conf.getfloat('Run', 'table_cadence_jitter_spm', fallback=4)
-                                        if randomize else 0.0))
-                actual_km = float(task['data']['recordMileage'])
-                # Permit only floating point residue at a singleton range edge;
-                # recordMileage remains the actual sum of the saved geometry.
-                if actual_km < min_km - 1e-6 or actual_km > max_km + 1e-6:
-                    raise ValueError('生成后的路线里程超出所选范围，请重新生成')
-            elif settings['randomize']:
-                task = drift_function()(original,
-                    max_offset_m=conf.getfloat('Run', 'table_position_jitter_m', fallback=.8),
-                    duration_jitter_ratio=conf.getfloat('Run', 'table_duration_jitter_ratio', fallback=.03),
-                    cadence_jitter_spm=conf.getfloat('Run', 'table_cadence_jitter_spm', fallback=4), rng=rng)
-            original_summary, prepared = summary(original), summary(task)
-            plan_id = secrets.token_hex(16)
-            plan = {'id': plan_id, 'created_at': datetime.now(timezone.utc).isoformat(),
-                    'seed': str(seed), 'fingerprint': fingerprint, 'fingerprint_version': 2,
-                    'source_kind': source['kind'], 'source_content_sha256': source['content_sha256'],
-                    'source_name': source['name'], 'source_route_id': source['route_id'],
-                    'source_task_id': str(settings.get('selected_task_id') or conf.get('Run', 'task_id', fallback='')),
-                    'source_index': source.get('index', 0),
-                    'source_path': source['path'], 'original': original_summary,
-                    'prepared': prepared, 'randomize': bool(settings['randomize']),
-                    'strategy': route_strategy, 'geometry': geometry,
-                    'revision': 1, 'parent_id': None, 'root_id': plan_id,
-                    'edited': False,
-                    'randomization': task['data'].get('_randomization', {})
-                                     if settings['randomize'] and route_strategy == 'original'
-                                     else ({'durationFactor': geometry.get('duration_factor'),
-                                            'cadence': geometry.get('cadence'),
-                                            'maxOffsetM': geometry.get('max_offset_m')}
-                                           if settings['randomize'] and route_strategy == 'distance' else {})}
+            return self._save_new_plan(task, plan)
+
+    def generate(self, settings, config_text, route_source=None, checkpoint_task=None):
+        with _PLAN_LOCK:
+            task, plan = self.build_candidate(
+                settings, config_text, route_source=route_source,
+                checkpoint_task=checkpoint_task)
             return self._save_new_plan(task, plan)
 
     def validate(self, plan_id, settings, config_text, source_resolver=None):

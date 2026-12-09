@@ -158,6 +158,10 @@ class WorkoutTransportTest(unittest.TestCase):
                     reloaded = api('/api/bootstrap')
                     for key in ('uploaded_points', 'percent', 'distance_km', 'route_time_s'):
                         self.assertEqual(reloaded['progress'][key], state['progress'][key])
+                    replayed = api('/api/events?after=' + str(state['event_cursor'] + 1000))
+                    self.assertEqual(replayed['event_cursor'], state['event_cursor'])
+                    self.assertTrue(state['events'])
+                    self.assertEqual(replayed['events'], api('/api/events?after=0')['events'])
                     self.assertTrue(api('/api/shutdown', {})['ok'])
                     self.assertEqual(process.wait(5), 0)
                     return state

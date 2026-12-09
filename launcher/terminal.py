@@ -170,7 +170,7 @@ while ($true) {
             self.status = '停止中'
         try:
             if os.name == 'nt':
-                result = subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                result = subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
                                         creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
                 if result.returncode and process.poll() is None:
                     process.terminate()

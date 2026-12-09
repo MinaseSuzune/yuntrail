@@ -5,11 +5,11 @@
   const runView = window.RunView.create({ durationMs: 280 });
 
   const WIZARD_STEPS = [
-    { chamber: 'atelier', title: '检查运行环境', desc: '先确认核心运行环境是否就绪，缺少组件时点击「安装核心依赖」即可。' },
-    { chamber: 'account', title: '填写账号信息', desc: '可将抓包文本粘贴进「从抓包文本填入」，核对 5 项资料后点击「保存账号配置」。' },
-    { chamber: 'gallery', title: '选择任务与路线', desc: '先选择跑步任务，再导入本地路线文件，或从历史记录中挑选一条。' },
-    { chamber: 'stage',   title: '预览路线与打卡点', desc: '点击「刷新路线」查看轨迹，再点击「更新打卡点」核对覆盖情况。' },
-    { chamber: 'stage',   title: '做一次离线检查', desc: '点击「离线检查」在本机模拟运行一遍（不会上传数据），在终端查看结果。' }
+    { chamber: 'atelier', title: '检查运行环境', desc: '确认核心组件已就绪，缺少时点「安装核心依赖」即可，不影响系统环境。' },
+    { chamber: 'account', title: '填写账号资料', desc: '点「从抓包文本填入」粘贴最省事，核对 5 项资料后点保存。' },
+    { chamber: 'gallery', title: '选择任务与路线', desc: '先选好要跑的任务，再从历史记录导入一条，或选择本地路线文件。' },
+    { chamber: 'stage',   title: '刷新并预览路线', desc: '填好里程范围、选好拟真档位（默认低风险），点「刷新路线」查看轨迹与打卡点。' },
+    { chamber: 'stage',   title: '做一次离线检查', desc: '正式运行前建议先点「离线检查」，纯本机模拟不上传数据，可在终端查看结果。' }
   ];
 
   const TILE_PROVIDERS = [
@@ -44,6 +44,27 @@
     selectedRouteId: '',
     deletedCache: null,
     strategy: 'original',
+    routeProfile: 'conservative',
+    routeProfiles: {
+      conservative: {
+        id: 'conservative',
+        label: '稳健低风险',
+        short_desc: '默认推荐 · 紧贴真实跑道走廊，温和变化起终点与节奏',
+        ui_defaults: { jitter_m: 0.8, pace_pct: 3.0, cadence_spm: 4 }
+      },
+      balanced: {
+        id: 'balanced',
+        label: '自然拟真',
+        short_desc: '明显错开起终点与每圈走线，真实快慢起伏，风险可控',
+        ui_defaults: { jitter_m: 1.8, pace_pct: 5.0, cadence_spm: 7 }
+      },
+      expressive: {
+        id: 'expressive',
+        label: '高随机探索',
+        short_desc: '最大化每次路线与节奏差异，内置弯道收紧与走廊护栏防穿墙',
+        ui_defaults: { jitter_m: 3.0, pace_pct: 7.5, cadence_spm: 10 }
+      }
+    },
     distMin: 1.6,
     distMax: 5.0,
     jitter: 0.8,
@@ -60,6 +81,7 @@
     wizardStarted: false,
     envOk: null,
     runtime: { running: false, kind: 'idle', status: '就绪' },
+    connectionOffline: false,
     readiness: null,
     guide: window.__EMBEDDED_GUIDE__ || null,
     school: { school_name: '', school_id: '', school_host: '', yun_host: '', app_edition: '' },
@@ -1234,6 +1256,15 @@
     document.getElementById('distance-range-row').style.display = state.strategy === 'distance' ? 'flex' : 'none';
     document.getElementById('val-dist').textContent = `${state.distMin.toFixed(2)} – ${state.distMax.toFixed(2)} km`;
 
+    const activeProfile = state.routeProfiles[state.routeProfile] || state.routeProfiles.conservative;
+    document.querySelectorAll('[data-route-profile]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.routeProfile === activeProfile.id);
+    });
+    const profVal = document.getElementById('val-route-profile');
+    if (profVal) profVal.textContent = activeProfile.label;
+    const profHint = document.getElementById('route-profile-hint');
+    if (profHint) profHint.textContent = activeProfile.short_desc;
+
     // Checkpoints — 打卡点 1, 2, 3...
     const cpList = document.getElementById('checkpoint-list');
     cpList.replaceChildren();
@@ -1316,8 +1347,12 @@
     const runtime = state.runtime;
     const managed = runtime.kind === 'managed';
     const busy = runtime.running || runtime.install?.running;
-    document.getElementById('status-halo').classList.toggle('running', Boolean(busy));
-    document.getElementById('status-text').textContent = runtime.install?.running ? '正在装组件' : runProgressLabel(runtime);
+    const halo = document.getElementById('status-halo');
+    halo.classList.toggle('running', !state.connectionOffline && Boolean(busy));
+    halo.classList.toggle('offline', state.connectionOffline);
+    halo.disabled = !state.connectionOffline;
+    document.getElementById('status-text').textContent = state.connectionOffline ? '本地服务已断开 · 重连中'
+      : runtime.install?.running ? '正在装组件' : runProgressLabel(runtime);
     document.getElementById('launch-label').textContent = managed ? '停止任务' : '开始运行';
     document.getElementById('btn-launch').disabled = Boolean(!managed && busy);
     document.getElementById('term-stop').disabled = !runtime.running;
@@ -1343,6 +1378,7 @@
       document.getElementById(id).disabled = Boolean(busy || state.historyLoading);
     }
     document.querySelectorAll('[data-strategy]').forEach(btn => { btn.disabled = Boolean(busy); });
+    document.querySelectorAll('[data-route-profile]').forEach(btn => { btn.disabled = Boolean(busy); });
   }
 
   function buildRoutePrintSvg(latlngs) {
@@ -1944,6 +1980,26 @@
       renderStage();
     });
   });
+  document.querySelectorAll('[data-route-profile]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const nextId = btn.dataset.routeProfile;
+      const spec = state.routeProfiles[nextId];
+      if (!spec) return;
+      state.routeProfile = nextId;
+      if (spec.ui_defaults) {
+        state.jitter = Number(spec.ui_defaults.jitter_m ?? state.jitter);
+        state.paceJitter = Number(spec.ui_defaults.pace_pct ?? state.paceJitter);
+        state.cadenceJitter = Number(spec.ui_defaults.cadence_spm ?? state.cadenceJitter);
+        document.getElementById('slider-jitter').value = String(state.jitter);
+        document.getElementById('val-jitter').textContent = `${state.jitter.toFixed(1)} m`;
+        document.getElementById('slider-pace').value = String(state.paceJitter);
+        document.getElementById('val-pace').textContent = `${state.paceJitter.toFixed(1)} %`;
+        document.getElementById('slider-cadence').value = String(state.cadenceJitter);
+        document.getElementById('val-cadence').textContent = `${state.cadenceJitter} spm`;
+      }
+      renderStage();
+    });
+  });
   document.getElementById('inp-dist-min').addEventListener('input', e => { state.distMin = Math.max(0.5, parseFloat(e.target.value) || 1.6); renderStage(); });
   document.getElementById('inp-dist-max').addEventListener('input', e => { state.distMax = Math.max(state.distMin, parseFloat(e.target.value) || 5.0); renderStage(); });
   document.getElementById('slider-jitter').addEventListener('input', e => {
@@ -2253,7 +2309,6 @@
     renderGuideModal, showToast, appendTerminal, switchChamber, syncRunProgress } = hook;
 
   let B = null;
-  let cursor = 0;
   let accountConfigRequest = null;
   let accountConfigLoaded = false;
   let welcomeChecked = false;
@@ -2411,8 +2466,14 @@
       face_photo: set.face_photo || '',
       face_detection: set.face_detection || ''
     };
+    if (Array.isArray(data.route_profiles)) {
+      data.route_profiles.forEach(item => {
+        if (item?.id) state.routeProfiles[item.id] = item;
+      });
+    }
     if (initial || changed === 'run') {
       state.strategy = set.route_strategy || 'original';
+      state.routeProfile = state.routeProfiles[set.route_profile] ? set.route_profile : 'conservative';
       state.distMin = Number(set.distance_min_km ?? 1.6);
       state.distMax = Number(set.distance_max_km ?? 5.0);
       state.jitter = Number(run.table_position_jitter_m ?? 0);
@@ -2549,6 +2610,7 @@
   function runDraft() {
     const settings = {
       route_strategy: state.strategy,
+      route_profile: state.routeProfile,
       distance_min_km: state.distMin,
       distance_max_km: state.distMax
     };
@@ -2868,7 +2930,8 @@
   intercept('btn-refresh-route', async () => {
     await saveSection('run');
     await prepareCurrentRoute();
-    showToast('路线预览已更新。');
+    const prof = state.routeProfiles[state.routeProfile] || state.routeProfiles.conservative;
+    showToast(`路线预览已更新（${prof.label}）。`);
   });
 
   intercept('btn-refresh-cp', async () => {
@@ -3177,6 +3240,47 @@
     if (res.kind) applyRuntime(res);
   }, 'submit');
 
+  const statusHalo = document.getElementById('status-halo');
+  const connection = window.ConnectionState.create({
+    request: after => api('/api/events?after=' + after),
+    isHidden: () => document.hidden,
+    onOffline() {
+      state.connectionOffline = true;
+      statusHalo.title = '与本地服务失去连接，正在自动重连；若已关闭启动窗口，重新双击 start.cmd 即可。点击立即重试';
+      renderRuntime();
+      showToast('与本地服务断开连接，正在自动重连…');
+      appendTerminal('[连接提示] 与本地服务暂时断开，正在自动重连…\n');
+    },
+    async onUpdate(res, reconnected) {
+      if (reconnected) {
+        state.connectionOffline = false;
+        statusHalo.removeAttribute('title');
+      }
+      applyRuntime(res);
+      if (reconnected) {
+        showToast('已重新连上本地服务');
+        appendTerminal('[本地服务] 已重新连上 YunTrail 后端。\n');
+      }
+      if (res.events.length) {
+        const gap = res.dropped_events ? '[终端] 较早输出已超出实时缓冲区。\n' : '';
+        appendTerminal(gap + res.events.map(ev => ev.text).join(''));
+      }
+      const install = res.install;
+      if (install?.install_id && !install.running && installAnnouncement !== install.install_id) {
+        installAnnouncement = install.install_id;
+        if (!reconnected) showToast(install.message);
+        if (install.phase === 'complete') {
+          // Refresh errors here are not failures of the event connection.
+          const bootstrap = await api('/api/bootstrap').catch(() => null);
+          if (!bootstrap) return;
+          applyBootstrap(bootstrap);
+          applyEnvironment(await api('/api/environment').catch(() => null));
+        }
+      }
+    },
+  });
+  statusHalo.addEventListener('click', connection.retry);
+
   // Auto-load tutorial, bootstrap, AND environment status on launch!
   api('/api/copy').then(copy => {
     state.guide = copy.guide || {};
@@ -3187,45 +3291,24 @@
   });
 
   api('/api/environment').then(applyEnvironment).catch(err => {
-    document.getElementById('env-venv-state').textContent = '检查失败';
+    const pyEl = document.getElementById('env-py-ver');
+    const stEl = document.getElementById('env-venv-state');
+    const phEl = document.getElementById('env-photo-state');
+    if (pyEl && pyEl.textContent.includes('检测中')) pyEl.textContent = '检查失败';
+    if (stEl) stEl.textContent = '检查失败';
+    if (phEl && phEl.textContent.includes('检测中')) phEl.textContent = '检查失败';
     const status = document.getElementById('env-install-status');
     status.hidden = false;
     status.textContent = err.message;
   });
 
   api('/api/bootstrap').then(data => {
-    cursor = data.running ? (data.job_start_cursor || 0) : (data.event_cursor || 0);
     applyBootstrap(data);
     appendTerminal('[本地服务] 已连接 YunTrail 后端。\n');
-    pollEvents();
+    connection.start((data.running ? data.job_start_cursor : data.event_cursor) || 0);
   }).catch(err => {
+    if (err.status === 401) return;
     appendTerminal('[连接提示] ' + err.message + '\n');
     showToast('本地服务连接失败：' + err.message);
   });
-
-  async function pollEvents() {
-    let delay = document.hidden ? 3500 : 1400;
-    try {
-      const res = await api('/api/events?after=' + cursor);
-      if (res.events?.length) {
-        cursor = res.events.at(-1).id;
-        const gap = res.dropped_events ? '[终端] 较早输出已超出实时缓冲区。\n' : '';
-        appendTerminal(gap + res.events.map(ev => ev.text).join(''));
-      }
-      applyRuntime(res);
-      const install = res.install;
-      if (install?.install_id && !install.running && installAnnouncement !== install.install_id) {
-        installAnnouncement = install.install_id;
-        showToast(install.message);
-        if (install.phase === 'complete') {
-          applyBootstrap(await api('/api/bootstrap'));
-          applyEnvironment(await api('/api/environment'));
-        }
-      }
-      if (!document.hidden && (res.running || install?.running || res.events?.length)) delay = 350;
-    } catch (_) {
-      delay = 2500;
-    }
-    setTimeout(pollEvents, delay);
-  }
 })();

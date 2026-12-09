@@ -105,6 +105,7 @@ class PanelAuthTest(unittest.TestCase):
                 self.post(first, url, 'api/panel/password',
                           {'current_password': 'yuntrill-local', 'new_password': password}).close()
                 self.assert_status(401, second.open, url + 'api/bootstrap', timeout=10)
+                self.assert_status(401, second.open, url + 'api/events?after=0', timeout=10)
                 with first.open(Request(url + 'api/health', headers=machine), timeout=10) as health:
                     self.assertIs(json.load(health)['using_default_password'], False)
                 self.assert_status(401, self.login, first, url, 'yuntrill-local')

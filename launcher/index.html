@@ -24,10 +24,10 @@
       <div class="brand-title">YunTrail</div>
 
       <div class="header-meta">
-        <div class="status-halo" id="status-halo">
+        <button type="button" class="status-halo" id="status-halo" disabled>
           <span class="status-dot"></span>
           <span id="status-text">就绪</span>
-        </div>
+        </button>
 
         <div class="palette-bar" role="group" aria-label="切换主题">
           <button type="button" class="palette-swatch swatch-paper active" data-theme-pick="paper" title="宣纸 · 墨韵"></button>
@@ -63,7 +63,7 @@
         <span class="wizard-step-badge" id="wizard-step-badge">新手引导 1 / 5</span>
         <div>
           <div class="wizard-title" id="wizard-title">检查运行环境</div>
-          <div class="wizard-desc" id="wizard-desc">先看看基础组件是不是已经装好，缺什么在这页点一下安装就行。</div>
+          <div class="wizard-desc" id="wizard-desc">确认核心组件已就绪，缺什么直接点安装即可，不影响系统环境。</div>
         </div>
       </div>
       <div class="wizard-actions">
@@ -149,29 +149,45 @@
               </div>
             </div>
 
-            <div class="sculpt-row">
+            <div class="sculpt-row route-profile-block">
               <div class="sculpt-head">
-                <span>位置微调范围</span>
-                <span class="sculpt-val" id="val-jitter">0.8 m</span>
+                <span>拟真与风险档位</span>
+                <span class="sculpt-val" id="val-route-profile">稳健低风险</span>
               </div>
-              <input type="range" class="art-slider" id="slider-jitter" min="0" max="8" step="0.2" value="0.8">
+              <div class="segment-bar segment-bar-3" role="group" aria-label="拟真与风险档位">
+                <button type="button" class="segment-btn active" data-route-profile="conservative">稳健低风险</button>
+                <button type="button" class="segment-btn" data-route-profile="balanced">自然拟真</button>
+                <button type="button" class="segment-btn" data-route-profile="expressive">高随机探索</button>
+              </div>
+              <div class="route-profile-hint" id="route-profile-hint">默认推荐 · 紧贴真实跑道走廊，温和变化起终点与节奏</div>
             </div>
 
-            <div class="sculpt-row">
-              <div class="sculpt-head">
-                <span>时长微调比例</span>
-                <span class="sculpt-val" id="val-pace">3.0 %</span>
+            <details class="advanced-tuning" id="advanced-tuning">
+              <summary>高级微调参数</summary>
+              <div class="sculpt-row">
+                <div class="sculpt-head">
+                  <span>位置微调范围</span>
+                  <span class="sculpt-val" id="val-jitter">0.8 m</span>
+                </div>
+                <input type="range" class="art-slider" id="slider-jitter" min="0" max="8" step="0.2" value="0.8">
               </div>
-              <input type="range" class="art-slider" id="slider-pace" min="0" max="8" step="0.5" value="3.0">
-            </div>
 
-            <div class="sculpt-row">
-              <div class="sculpt-head">
-                <span>步频微调范围</span>
-                <span class="sculpt-val" id="val-cadence">4 spm</span>
+              <div class="sculpt-row">
+                <div class="sculpt-head">
+                  <span>时长微调比例</span>
+                  <span class="sculpt-val" id="val-pace">3.0 %</span>
+                </div>
+                <input type="range" class="art-slider" id="slider-pace" min="0" max="8" step="0.5" value="3.0">
               </div>
-              <input type="range" class="art-slider" id="slider-cadence" min="0" max="10" step="1" value="4">
-            </div>
+
+              <div class="sculpt-row">
+                <div class="sculpt-head">
+                  <span>步频微调范围</span>
+                  <span class="sculpt-val" id="val-cadence">4 spm</span>
+                </div>
+                <input type="range" class="art-slider" id="slider-cadence" min="0" max="10" step="1" value="4">
+              </div>
+            </details>
 
 
           </div>
@@ -321,7 +337,7 @@
             <div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;align-items:center;">
               <button type="button" class="icon-pill active" id="btn-save-account">保存账号配置</button>
               <button type="button" class="icon-pill" id="btn-open-capture">从抓包文本填入</button>
-              <span style="font-size:11.5px;color:var(--ink-muted);">5 项填齐后保存，会自动读取任务列表。</span>
+              <span style="font-size:11.5px;color:var(--ink-muted);">5 项填齐保存后会自动读取任务列表。</span>
             </div>
           </div>
 
@@ -448,7 +464,7 @@
             <strong>工作台登录</strong>
             <span>与学校账号分开</span>
           </div>
-          <p class="empty-hint">此密码只用于本机工作台登录，与学校学号、Token 和学校登录密码无关。</p>
+          <p class="empty-hint">仅用于本地工作台登录，和云运动账号、Token 及学校密码无关。</p>
           <div class="field-group" style="margin-bottom:12px;">
             <label class="field-label" for="panel-current-password">当前工作台密码</label>
             <input class="art-input" id="panel-current-password" type="password" autocomplete="current-password">
@@ -514,7 +530,7 @@
 
           <div class="field-group">
             <strong>备份与恢复</strong>
-            <p class="empty-hint">工作台密码、运行环境和日志不会打包。凭证和照片默认不带。</p>
+            <p class="empty-hint">换电脑或升级版本用。密码、环境和日志不打包，云运动凭证和照片默认也不带。</p>
             <label class="control-row"><input type="checkbox" id="backup-credentials">包含云运动凭证</label>
             <label class="control-row"><input type="checkbox" id="backup-media">包含照片</label>
             <div class="control-row local-data-actions">
@@ -536,7 +552,7 @@
 
         <details class="atelier-card" id="advanced-debug">
           <summary>高级调试</summary>
-          <p class="empty-hint">PowerShell 默认关闭。只有本机排障时才需手动启用；启用后命令会以当前 Windows 用户权限运行。</p>
+          <p class="empty-hint">平时用不到，默认关着。只有自己排障时才需要手动打开 PowerShell。</p>
           <div class="control-row">
             <span id="terminal-enable-status" role="status">PowerShell 未启用</span>
             <button type="button" class="icon-pill" id="btn-enable-terminal">启用 PowerShell</button>
@@ -564,7 +580,7 @@
       <div class="card-eyebrow"><strong>欢迎使用 YunTrail</strong><span>新手引导</span></div>
       <h3>第一次使用</h3>
       <p>可以跟着引导依次检查环境、填好账号、选好任务和路线，再做一次不上传数据的离线检查。</p>
-      <p style="font-size:12px;color:var(--ink-muted);">想先自己看看也可以，之后随时点右上角的「使用教程」就能重新打开引导。</p>
+      <p style="font-size:12px;color:var(--ink-muted);">也可以先自己看看，之后随时点右上角「使用教程」就能重新打开引导。</p>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap;">
         <button type="button" class="icon-pill" id="welcome-skip">先自己看看</button>
         <button type="button" class="icon-pill active" id="welcome-start">开始引导 →</button>
@@ -619,7 +635,7 @@
   <dialog id="capture-dialog" class="atelier-card" aria-labelledby="capture-title">
     <form id="capture-form">
       <h2 id="capture-title">从抓包文本填入</h2>
-      <label class="field-label" for="capture-input">将抓包工具里复制的一整段请求文本粘贴在下面，系统会自动提取账号字段：</label>
+      <label class="field-label" for="capture-input">把抓包工具复制出来的整段请求粘贴到下面，会自动提取 5 项账号信息：</label>
       <textarea id="capture-input" class="art-input mono" rows="8" required spellcheck="false" autocomplete="off"></textarea>
       <p class="empty-hint" id="capture-status" role="status"></p>
       <div class="control-row">
@@ -646,6 +662,7 @@
   <script src="/assets/leaflet/leaflet.js"></script>
   <script src="/ui/run_view.js"></script>
   <script src="/ui/history_view.js"></script>
+  <script src="/ui/connection_state.js"></script>
   <script src="/ui/atelier.js"></script>
 </body>
 </html>

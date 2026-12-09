@@ -35,6 +35,7 @@ ROOT = APP.parent
 PROJECT = ROOT / 'core'
 sys.path.insert(0, str(ROOT))
 from route_plan import RoutePlanner
+from route_humanizer import DEFAULT_ROUTE_PROFILE, normalize_route_profile, public_route_profiles
 from core.checkpoint import fetch_task as fetch_checkpoint_task, validate_route as validate_checkpoint_route, normalize_task as normalize_checkpoint_task
 from core.route_validation import validate_route_data
 from run_state import ManagedRun, RunOutput
@@ -221,7 +222,8 @@ def default_settings():
     return {'interpreter': default_interpreter(), 'mode': 'table', 'randomize': True,
             'selected_task_id': '', 'task_selection_initialized': False,
             'selected_route_id': '',
-            'route_strategy': 'original', 'distance_min_km': 1.5, 'distance_max_km': 5.0,
+            'route_strategy': 'original', 'route_profile': DEFAULT_ROUTE_PROFILE,
+            'distance_min_km': 1.5, 'distance_max_km': 5.0,
             'route_index': -1, 'task_dir': str(task_library('')),
             'quick': False, 'auto_confirm': True, 'auto_login': False,
             'save_login': False, 'use_face': False,
@@ -259,6 +261,7 @@ def normalize(settings, config_text=None):
         raise ValueError('运行模式无效')
     if result['route_strategy'] not in ('original', 'distance'):
         raise ValueError('路线生成方式不正确。')
+    result['route_profile'] = normalize_route_profile(result.get('route_profile', DEFAULT_ROUTE_PROFILE))
     for key in ('distance_min_km', 'distance_max_km'):
         value = float(result[key])
         if not math.isfinite(value) or value <= 0:
@@ -697,9 +700,57 @@ def prepare_route(payload):
         if not settings['selected_task_id']:
             raise ValueError('请选择任务并导入至少一条个人路线。')
     with PLAN_WRITES:
-        source = COLLECTIONS.select_route(COLLECTIONS.account_scope(text), settings['selected_task_id'],
-                                          settings['selected_route_id'] or None)
-        plan = RoutePlanner(DATA).generate(settings, text, route_source=source)
+        scope = COLLECTIONS.account_scope(text)
+        task_id = settings['selected_task_id']
+        selected_route_id = settings['selected_route_id'] or None
+        cp_bundle = cached_checkpoints(settings, text)
+        cp_task = cp_bundle.get('task') if isinstance(cp_bundle, dict) else None
+        planner = RoutePlanner(DATA)
+
+        if selected_route_id:
+            source = COLLECTIONS.select_route(scope, task_id, selected_route_id)
+            plan = planner.generate(settings, text, route_source=source, checkpoint_task=cp_task)
+        else:
+            listing = COLLECTIONS.list(scope, task_id).get('routes') or []
+            if not listing:
+                raise ValueError('当前任务还没有收藏路线。')
+            prev_plan = planner.current(settings, text, source_resolver=route_resolver(settings, text))
+            prev_route_id = prev_plan.get('source_route_id') if isinstance(prev_plan, dict) else None
+            candidate_ids = [item['route_id'] for item in listing]
+            # Shuffle with system randomness and place last-used route last so consecutive refreshes vary.
+            sys_rng = secrets.SystemRandom()
+            sys_rng.shuffle(candidate_ids)
+            if prev_route_id in candidate_ids and len(candidate_ids) > 1:
+                candidate_ids.remove(prev_route_id)
+                candidate_ids.append(prev_route_id)
+
+            best_candidate = None
+            best_score = (-1, -1)
+            last_error = None
+            for cand_id in candidate_ids[:8]:
+                try:
+                    source = COLLECTIONS.get_route(scope, task_id, cand_id)
+                    cand_task, cand_plan = planner.build_candidate(
+                        settings, text, route_source=source, checkpoint_task=cp_task)
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                if isinstance(cp_task, dict) and cp_task.get('rule_known'):
+                    check = validate_checkpoint_route(cp_task, cand_task)
+                    score = (1 if check.get('ok') else 0, int(check.get('observed_count') or 0))
+                    if score > best_score:
+                        best_score = score
+                        best_candidate = (cand_task, cand_plan)
+                    if check.get('ok'):
+                        break
+                else:
+                    best_candidate = (cand_task, cand_plan)
+                    break
+            if best_candidate is None:
+                if last_error is not None:
+                    raise last_error
+                raise ValueError('当前任务还没有可用的收藏路线。')
+            plan = planner.commit_candidate(*best_candidate)
     with LOCK:
         if settings != SETTINGS or text != CONFIG.read_text(encoding='utf-8-sig'):
             raise RuntimeError('生成期间配置发生变化，请重新刷新路线。')
@@ -763,7 +814,7 @@ def prepare_photo(payload):
             if index < 0:
                 raise ValueError('人脸序号无效')
             command += ['--face-index', str(index)]
-        result = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace',
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', errors='replace',
                                 timeout=90, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                 env=dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1'))
         try:
@@ -1215,6 +1266,7 @@ def bootstrap():
             **runtime(),
             'command': preview['command'], 'command_preview': preview,
             'route_plan': decorate_plan(plan, SETTINGS, text),
+            'route_profiles': public_route_profiles(),
             'checkpoints': cached_checkpoints(SETTINGS, text),
             'photo_tool': {'available': photo_tool_available,
                            'model_name': 'YuNet', 'model_bytes': 232589}}
@@ -1433,7 +1485,7 @@ def stop(*, wait=False):
     elif process is not None:
         if os.name == 'nt':
             try:
-                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
                                creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -1482,7 +1534,7 @@ types={'photo':[('图片','*.jpg *.jpeg *.png *.webp *.bmp')], 'detection':[('JS
 path=filedialog.askdirectory(title='选择路线文件夹',initialdir=sys.argv[2],parent=root) if kind=='folder' else filedialog.askopenfilename(title='选择文件',initialdir=sys.argv[2],filetypes=types[kind]+[('所有文件','*.*')],parent=root)
 print(json.dumps({'path':path},ensure_ascii=True)); root.destroy()
 '''
-    proc = subprocess.run([sys.executable, '-c', code, kind, str(PROJECT)], capture_output=True,
+    proc = subprocess.run([sys.executable, '-c', code, kind, str(PROJECT)], stdin=subprocess.DEVNULL, capture_output=True,
                           encoding='utf-8', errors='replace', timeout=600,
                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if proc.returncode:
@@ -1731,6 +1783,9 @@ class Handler(BaseHTTPRequestHandler):
                 if after < 0:
                     raise ValueError('日志游标必须是非负整数。')
                 with LOCK:
+                    # A tab that outlived this event stream can still have its old cursor.
+                    if after > SEQ:
+                        after = 0
                     events = []
                     for item in EVENTS:
                         if item['id'] > after:

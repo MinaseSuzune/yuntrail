@@ -86,8 +86,8 @@ class ReleasePackageTests(unittest.TestCase):
                 content = SAFE_CONFIG_EXAMPLE.encode("utf-8")
             elif relative == "launcher/runtime.json":
                 content = RUNTIME_MANIFEST.encode("utf-8")
-            elif relative == "launcher/bootstrap.ps1":
-                content = (ROOT / "launcher" / "bootstrap.ps1").read_bytes()
+            elif relative in ("launcher/bootstrap.ps1", "launcher/ui/connection_state.js"):
+                content = (ROOT / relative).read_bytes()
             else:
                 content = f"synthetic release fixture: {relative}\n".encode("utf-8")
             target.write_bytes(content)
@@ -141,6 +141,9 @@ class ReleasePackageTests(unittest.TestCase):
             files = {name.removeprefix("YunTrail/") for name in archive.namelist()
                      if not name.endswith("/")}
             self.assertEqual(files, set(ALLOWLIST))
+            connection_module = archive.read("YunTrail/launcher/ui/connection_state.js").decode("utf-8")
+            self.assertEqual(connection_module.replace("\r\n", "\n"),
+                             (ROOT / "launcher/ui/connection_state.js").read_text(encoding="utf-8"))
             self.assertNotIn("core/config.ini", files)
             self.assertFalse(any(name.startswith(".launcher/") for name in files))
             self.assertFalse(any("/route_library/" in name for name in files))

@@ -438,7 +438,8 @@ class EnvironmentService:
                 merge_stderr=False)
         else:
             completed = subprocess.run(
-                command, cwd=str(self.project), capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+                command, cwd=str(self.project), stdin=subprocess.DEVNULL,
+                capture_output=True, encoding='utf-8', errors='replace', timeout=60,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
             returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
@@ -708,7 +709,7 @@ class EnvironmentService:
                              merge_stderr: bool = True) -> tuple[int, str, str]:
         self._raise_if_cancelled(install_id)
         process = subprocess.Popen(
-            command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             text=True, encoding='utf-8', errors='replace', bufsize=1,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

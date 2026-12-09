@@ -67,8 +67,9 @@ def start_server():
             if session:
                 owned = session['owner_id'] == owner_id
                 return (process if owned else None), session
-            if process.poll() not in (None, 0):
-                break
+            code = process.poll()
+            if code is not None:
+                raise RuntimeError(f'本地服务提前退出（退出码 {code}），请查看启动日志。')
             time.sleep(0.15)
         raise RuntimeError('本地服务没有在预期时间内启动。')
     finally:
